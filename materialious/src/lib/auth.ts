@@ -196,7 +196,7 @@ export function shouldAttemptAutoLogin(currentPathname: string): boolean {
 	if (!get(invidiousInstanceStore)) return false;
 
 	// Never fire while we're mid-callback on the token-authorization return path.
-	if (currentPathname === resolve('/invidious/auth')) return false;
+	if (currentPathname === resolve('/(app)/login/invidious/callback')) return false;
 
 	if (hasAutoLoginBeenAttemptedThisSession()) return false;
 
