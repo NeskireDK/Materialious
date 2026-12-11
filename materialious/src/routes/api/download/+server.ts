@@ -34,7 +34,7 @@ export async function GET({ request, url, locals }) {
 	const data = zDownloadSchema.safeParse(Object.fromEntries(url.searchParams));
 
 	if (!data.success) {
-		throw error(400, data.error.message);
+		throw error(400, 'Invalid request');
 	}
 
 	const { downloadId } = data.data;
@@ -56,7 +56,8 @@ export async function GET({ request, url, locals }) {
 		});
 	} catch (err) {
 		if (downloadId) clearDownloadProgress(downloadId);
-		throw error(500, err instanceof Error ? err.message : 'Failed to prepare download');
+		console.error('Failed to prepare download:', err);
+		throw error(500, 'Failed to prepare download');
 	}
 
 	const headers = new Headers({
@@ -69,7 +70,7 @@ export async function GET({ request, url, locals }) {
 		headers.set('Content-Length', String(resolved.size));
 	}
 
-	// Wrap the stream so that ffmpeg is cleaned up when the client disconnects.
+	// Wrap the stream so temp files are cleaned up when the client disconnects.
 	let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 
 	const stream = new ReadableStream<Uint8Array>({

@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
+	import ui from 'beercss';
 	import { bookmarkletSaveToUrl } from '#lib/externalSettings/index';
 	import { letterCase, titleCases, type TitleCase } from '#lib/letterCasing';
 	import { Capacitor } from '@capacitor/core';
@@ -11,7 +13,6 @@
 	import { getPages, type Pages } from '#lib/navPages';
 	import {
 		setInvidiousInstance,
-		goToInvidiousLogin,
 		invidiousLogout,
 		setMaterialiousBackend,
 		removeMaterialiousBackend
@@ -28,7 +29,7 @@
 		interfaceAutoExpandDesc,
 		interfaceHideShorts,
 		interfaceDefaultPage,
-		interfaceDisableAutoUpdate,
+		interfaceCustomTitleBar,
 		interfaceForceCase,
 		interfaceRegionStore,
 		interfaceSearchHistoryEnabled,
@@ -46,6 +47,12 @@
 	let invidiousInstance = $derived($invidiousInstanceStore ?? '');
 
 	let invalidInstance = $state(false);
+
+	function closeSettings() {
+		if (document.querySelector<HTMLDialogElement>('#dialog-settings')?.open) {
+			ui('#dialog-settings');
+		}
+	}
 
 	let materialiousBackend = $derived($materialiousBackendStore ?? '');
 
@@ -86,10 +93,11 @@
 		location.reload();
 	}
 
-	if (Capacitor.getPlatform() === 'electron') {
-		interfaceDisableAutoUpdate.subscribe((isDisabled) => {
-			window.electronAPI.doUpdateCheck(isDisabled);
-		});
+	function toggleCustomTitleBar() {
+		const enabled = !$interfaceCustomTitleBar;
+		interfaceCustomTitleBar.set(enabled);
+		// The window is recreated so the OS frame can change.
+		void window.electronAPI?.setCustomTitleBar(enabled).catch(() => {});
 	}
 
 	let pages: Pages = $state([]);
@@ -133,23 +141,33 @@
 				</button>
 			</nav>
 		</form>
-		{#if isMobile()}
-			<LogoutButton />
-		{/if}
-		{#if (isOwnBackend()?.internalAuth || $materialiousBackendStore) && $invidiousInstanceStore}
-			{#if !$invidiousAuthStore}
-				<button class="surface-container-highest" onclick={goToInvidiousLogin}>
-					<i>link</i>
-					<span>{$_('linkInvidious')}</span>
-				</button>
-			{:else}
-				<button class="surface-container-highest" onclick={invidiousLogout}>
-					<i>link_off</i>
-					<span>{$_('unlinkInvidious')}</span>
-				</button>
+		<nav class="wrap">
+			<LogoutButton class={isMobile() ? '' : 's'} />
+			{#if (isOwnBackend()?.internalAuth || $materialiousBackendStore) && $invidiousInstanceStore}
+				{#if !$invidiousAuthStore}
+					<a
+						class="button surface-container-highest"
+						href={resolve('/(app)/login/invidious')}
+						onclick={closeSettings}
+					>
+						<i>link</i>
+						<span>{$_('linkInvidious')}</span>
+					</a>
+				{:else}
+					<button
+						class="surface-container-highest"
+						onclick={async () => {
+							closeSettings();
+							await invidiousLogout();
+						}}
+					>
+						<i>link_off</i>
+						<span>{$_('unlinkInvidious')}</span>
+					</button>
+				{/if}
 			{/if}
-			<div class="space"></div>
-		{/if}
+		</nav>
+		<div class="space"></div>
 		{#if !isOwnBackend()?.internalAuth && $invidiousInstanceStore}
 			<div class="field no-margin">
 				<nav class="no-padding">
@@ -171,13 +189,13 @@
 			<div class="space"></div>
 		{/if}
 	{:else}
-		{#if isMobile()}
-			<LogoutButton />
-		{/if}
+		<LogoutButton class={isMobile() ? '' : 's'} />
 		<div class="space"></div>
 	{/if}
 
 	<AllowInsecureRequests show={invalidInstance || invalidMaterialiousBackend} />
+{:else}
+	<LogoutButton class={isMobile() ? '' : 's'} />
 {/if}
 
 {#if remoteMaterialiousSupported()}
@@ -322,22 +340,24 @@
 	</nav>
 </div>
 
-<div class="field no-margin">
-	<nav class="no-padding">
-		<div class="max">
-			<div>{$_('layout.hideShorts')}</div>
-		</div>
-		<label class="switch" tabindex="0">
-			<input
-				type="checkbox"
-				bind:checked={$interfaceHideShorts}
-				onclick={() => interfaceHideShorts.set(!$interfaceHideShorts)}
-				role="switch"
-			/>
-			<span></span>
-		</label>
-	</nav>
-</div>
+{#if $backendInUseStore !== 'yt'}
+	<div class="field no-margin">
+		<nav class="no-padding">
+			<div class="max">
+				<div>{$_('layout.hideShorts')}</div>
+			</div>
+			<label class="switch" tabindex="0">
+				<input
+					type="checkbox"
+					bind:checked={$interfaceHideShorts}
+					onclick={() => interfaceHideShorts.set(!$interfaceHideShorts)}
+					role="switch"
+				/>
+				<span></span>
+			</label>
+		</nav>
+	</div>
+{/if}
 
 <div class="field no-margin">
 	<nav class="no-padding">
@@ -395,22 +415,24 @@
 {/if}
 
 {#if Capacitor.getPlatform() == 'electron'}
-	<div class="field no-margin">
-		<nav class="no-padding">
-			<div class="max">
-				<div>{$_('layout.disableAutoUpdate')}</div>
-			</div>
-			<label class="switch" tabindex="0">
-				<input
-					type="checkbox"
-					bind:checked={$interfaceDisableAutoUpdate}
-					onclick={() => interfaceDisableAutoUpdate.set(!$interfaceDisableAutoUpdate)}
-					role="switch"
-				/>
-				<span></span>
-			</label>
-		</nav>
-	</div>
+	{#if window.electronAPI?.customTitleBarSupported}
+		<div class="field no-margin">
+			<nav class="no-padding">
+				<div class="max">
+					<div>{$_('layout.customTitleBar')}</div>
+				</div>
+				<label class="switch" tabindex="0">
+					<input
+						type="checkbox"
+						bind:checked={$interfaceCustomTitleBar}
+						onclick={toggleCustomTitleBar}
+						role="switch"
+					/>
+					<span></span>
+				</label>
+			</nav>
+		</div>
+	{/if}
 {/if}
 
 <ComboBox

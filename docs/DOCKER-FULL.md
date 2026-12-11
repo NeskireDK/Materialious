@@ -18,12 +18,38 @@ This guide is for the docker image `wardpearce/materialious-full`. It is **not**
 
 ## TOC
 
+- [Quick deployment script](#quick-deployment-script)
 - [Step 1: Deploy the container](#step-1-deploy-the-container)
   - [Invidious configuration](#invidious-configuration-if-using-invidious)
   - [Proof-of-work Captcha](#proof-of-work-captcha)
   - [Docker Compose](#docker-compose)
 - [Step 2 (Optional, but recommended): Self-host RYD-Proxy](#step-2-optional-but-recommended-self-host-ryd-proxy)
 - [Troubleshooting](#troubleshooting)
+
+## Quick deployment script
+
+Run this in a terminal to download the script from GitHub and start setup:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Materialious/Materialious/main/deploy-full.sh | bash
+```
+
+If you already have the repository checked out, run:
+
+```bash
+./deploy-full.sh
+```
+
+The script prompts for the host port, public origin, optional Invidious URL, Return YouTube Dislike, SponsorBlock, DeArrow, built-in accounts, and proxy authentication. The three API URLs use the defaults shown below; enter `-` at a prompt to disable one. If you enable built-in accounts, it also asks for an optional first admin username. It creates `~/materialious-full/compose.yaml` and a private `~/materialious-full/.env`, then starts the container. Pass a directory as the first argument to use another location. It refuses to overwrite an existing deployment.
+
+When built-in accounts are enabled, registration starts enabled so you can create the first account. After registering, set `PUBLIC_REGISTRATION_ALLOWED=false` in `.env` and apply the change:
+
+```bash
+cd ~/materialious-full
+docker compose up -d
+```
+
+The script sets `PUBLIC_CAPTCHA_DISABLED=true` for HTTP origins. For other settings, edit `.env` using the options below and rerun `docker compose up -d` in the deployment directory.
 
 ## Step 1: Deploy the container
 
@@ -70,6 +96,13 @@ services:
       retries: 3
       start_period: 15s
     environment:
+      # Public URL used by SvelteKit to validate form submissions. Set this
+      # to the exact scheme, hostname, and port used to access Materialious.
+      # Required when accessing over HTTP or behind a reverse proxy, for example:
+      # ORIGIN: "http://materialious.example.local:3000"
+      # ORIGIN: "https://materialious.example.com"
+      ORIGIN: ""
+
       # Secret key used to sign authentication cookies (minimum 16 characters).
       # Required only when PUBLIC_INTERNAL_AUTH is "true" (the default).
       # Use a long, random string. Generate one with:
@@ -121,6 +154,15 @@ services:
       # PUBLIC_RATE_LIMIT_DISABLED is a deprecated alias that also works.
       RATE_LIMIT_DISABLED: "false"
 
+      # Rate limits are applied per client IP. Behind a reverse proxy every
+      # request appears to come from the proxy, so all users share one limit
+      # (a few failed logins would lock everyone out). Set these so the real
+      # client IP is used. XFF_DEPTH is the number of trusted proxies in front
+      # of Materialious. Only set them when a proxy is present: otherwise
+      # clients can spoof the header to dodge limits.
+      # ADDRESS_HEADER: "X-Forwarded-For"
+      # XFF_DEPTH: "1"
+
       # Number of days to keep watch history before automatic deletion.
       # Set to "-1" to keep history forever. Defaults to 365 days.
       HISTORY_CULLING: "365"
@@ -128,6 +170,9 @@ services:
       # Comma-separated list of additional domains allowed through the proxy.
       # Use base domains only (e.g. "youtube.com,google.com").
       # Do NOT include protocol or paths (not "https://youtube.com").
+      # These domains must resolve to public IP addresses; the proxy refuses
+      # private, loopback and link-local addresses. Services on your own
+      # network belong in a PUBLIC_DEFAULT_*_INSTANCE setting instead.
       WHITELIST_BASE_DOMAIN: ""
 
       # Path to a CA certificate file to trust (useful for self-signed certs).
@@ -260,10 +305,11 @@ The proof-of-work captcha only works over HTTPS. Either put this container behin
 
 The proxy only allows known base domains, plus whatever you configure:
 
-- Every `PUBLIC_DEFAULT_*_INSTANCE` URL is automatically whitelisted for you.
+- Every `PUBLIC_DEFAULT_*_INSTANCE` URL is automatically whitelisted for you. These are the only hosts allowed to resolve to a private address (for example another container on the same Docker network).
 - Add any other service through `WHITELIST_BASE_DOMAIN`, a comma-separated list of **base domains only**.
   - Correct: `"youtube.com,google.com"`
   - Incorrect: `"https://youtube.com,https://videos.google.com"`
+  - These domains must resolve to public IP addresses. If the proxy log shows `resolves only to private addresses`, configure that service as a `PUBLIC_DEFAULT_*_INSTANCE` instead.
 - After changing any `PUBLIC_*` or `WHITELIST_BASE_DOMAIN` value, restart the container:
 
 ```bash

@@ -33,6 +33,8 @@ interface ShakaResponseArgs {
 	arrayBuffer?: Uint8Array | ArrayBuffer;
 }
 
+const MAX_SABR_FOLLOWUPS = 3;
+
 function isGoogleVideoURL(url: string): boolean {
 	if (url.startsWith('sabr://')) {
 		return true;
@@ -64,8 +66,18 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
 	private requestMetadataManager?: RequestMetadataManager;
 	private cacheManager?: CacheManager | null;
 	private abortControllers = new Set<AbortController>();
+	private followupOperations = new Set<shaka.net.NetworkingEngine.PendingRequest>();
+	private followupBudgets = new WeakMap<shaka.extern.Request, { remaining: number }>();
+	private originalRequests = new WeakMap<shaka.extern.Request, { uri: string; range?: string }>();
+	private policyOnlyRequests = new WeakSet<shaka.extern.Request>();
+	private backoffUntil = 0;
 	private streamProtectionHandler?: (status: number) => Promise<void> | void;
+	private mediaDeliveredHandler?: (bytes: number) => void;
 	private isDisposed = false;
+
+	public isBackingOff(): boolean {
+		return Date.now() < this.backoffUntil;
+	}
 
 	private requestFilter?: (
 		type: shaka.net.NetworkingEngine.RequestType,
@@ -109,6 +121,23 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
 	 */
 	public setStreamProtectionHandler(handler: (status: number) => Promise<void> | void): void {
 		this.streamProtectionHandler = handler;
+	}
+
+	/** Registers a callback invoked for each SABR response that delivers media. */
+	public setMediaDeliveredHandler(handler: (bytes: number) => void): void {
+		this.mediaDeliveredHandler = handler;
+	}
+
+	private reportMediaDelivered(
+		requestMetadata: SabrRequestMetadata,
+		data?: ArrayBuffer | ArrayBufferView
+	): void {
+		if (!requestMetadata.isSABR || !data?.byteLength) return;
+		try {
+			this.mediaDeliveredHandler?.(data.byteLength);
+		} catch {
+			// Diagnostics must never break segment delivery.
+		}
 	}
 
 	private parseRequest(
@@ -167,7 +196,7 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
 			const timer = new shaka.util.Timer(() => {
 				abortStatus.timedOut = true;
 				controller.abort();
-				console.warn('[ShakaPlayerAdapter]', 'Request aborted due to timeout:', uri, requestType);
+				console.warn('[ShakaPlayerAdapter] Request timed out', { requestType });
 			});
 			timer.tickAfter(timeoutMs / 1000);
 			operation.finally(() => {
@@ -248,6 +277,7 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
 		let lastTime = Date.now();
 
 		const sabrUmpReader = new SabrUmpProcessor(requestMetadata, this.cacheManager ?? undefined);
+		let reportedProtectionStatus: number | undefined;
 
 		const checkResultIntegrity = async (result: UmpProcessingResult | null | undefined) => {
 			if (this.isDisposed) {
@@ -262,11 +292,15 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
 
 			const streamProtectionStatus = requestMetadata.streamInfo?.streamProtectionStatus?.status;
 
-			if (streamProtectionStatus !== undefined) {
+			if (
+				streamProtectionStatus !== undefined &&
+				streamProtectionStatus !== reportedProtectionStatus
+			) {
+				reportedProtectionStatus = streamProtectionStatus;
 				try {
 					await this.streamProtectionHandler?.(streamProtectionStatus);
-				} catch (error) {
-					console.warn('[ShakaPlayerAdapter] Stream protection handler failed', error);
+				} catch {
+					// The recovery path reports its outcome. Keep the segment error retryable.
 				}
 			}
 
@@ -275,15 +309,18 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
 				(!!requestMetadata.error || streamProtectionStatus === 3) &&
 				!requestMetadata.streamInfo?.sabrContextUpdate
 			) {
-				throw createRecoverableError('Server streaming error', requestMetadata);
+				throw createRecoverableError('Server streaming error', { streamProtectionStatus });
 			}
 		};
 
 		const shouldReturnEmptyResponse = () => {
-			return (
-				requestMetadata.isSABR &&
-				(requestMetadata.streamInfo?.redirect || requestMetadata.streamInfo?.sabrContextUpdate)
-			);
+			const info = requestMetadata.streamInfo;
+			if (!requestMetadata.isSABR || !info) return false;
+			if (info.redirect || info.sabrContextUpdate || info.reloadPlaybackContext) return true;
+			if (!info.nextRequestPolicy) return false;
+
+			this.policyOnlyRequests.add(request);
+			return true;
 		};
 
 		try {
@@ -304,6 +341,7 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
 				await checkResultIntegrity(result);
 
 				if (result) {
+					this.reportMediaDelivered(requestMetadata, result.data);
 					return this.createShakaResponse({
 						uri,
 						request,
@@ -396,6 +434,7 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
 
 					if (result) {
 						abortController.abort();
+						this.reportMediaDelivered(requestMetadata, result.data);
 						return this.createShakaResponse({
 							uri,
 							request,
@@ -590,14 +629,12 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
 		// Shaka reruns filters on the same request for each network retry. Keep
 		// the logical URI: the HTTPS URL we wrote on the previous attempt would
 		// otherwise be interpreted as plain UMP, losing the SABR request body.
-		const originalUris = new WeakMap<shaka.extern.Request, string>();
-
 		this.requestFilter = async (type, request, context) => {
-			const originalUri = originalUris.get(request) ?? request.uris[0];
+			const originalUri = this.originalRequests.get(request)?.uri ?? request.uris[0];
 			if (type !== shaka.net.NetworkingEngine.RequestType.SEGMENT || !isGoogleVideoURL(originalUri))
 				return;
 
-			originalUris.set(request, originalUri);
+			this.originalRequests.set(request, { uri: originalUri, range: request.headers.Range });
 
 			const modifiedRequest = await (async () => {
 				try {
@@ -643,32 +680,74 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
 			if (type !== shaka.net.NetworkingEngine.RequestType.SEGMENT || !isGoogleVideoURL(requestUri))
 				return;
 
+			const streamInfo = this.requestMetadataManager?.getRequestMetadata(requestUri)?.streamInfo;
+			const delay = streamInfo?.nextRequestPolicy?.backoffTimeMs;
+			if (delay && delay > 0) this.backoffUntil = Math.max(this.backoffUntil, Date.now() + delay);
+
 			const modifiedResponse = await (async () => {
 				try {
-					return await interceptor({
+					const originalRequest = response.originalRequest;
+					const policyOnly = this.policyOnlyRequests.delete(originalRequest);
+					if (
+						streamInfo?.reloadPlaybackContext &&
+						this.followupBudgets.get(originalRequest)?.remaining === 0
+					) {
+						throw createRecoverableError('SABR segment follow-up limit reached');
+					}
+					const makeRequest = async (url: string, headers: Record<string, string>) => {
+						if (this.isDisposed) {
+							throw new shaka.util.Error(
+								shaka.util.Error.Severity.RECOVERABLE,
+								shaka.util.Error.Category.NETWORK,
+								shaka.util.Error.Code.OPERATION_ABORTED
+							);
+						}
+
+						const budget = this.followupBudgets.get(originalRequest) ?? {
+							remaining: MAX_SABR_FOLLOWUPS
+						};
+						this.followupBudgets.set(originalRequest, budget);
+						if (budget.remaining <= 0) {
+							throw createRecoverableError('SABR segment follow-up limit reached');
+						}
+						budget.remaining--;
+
+						const followup = shaka.net.NetworkingEngine.makeRequest([url], {
+							...originalRequest.retryParameters,
+							maxAttempts: 1
+						});
+						Object.assign(followup.headers, headers);
+						this.followupBudgets.set(followup, budget);
+
+						const operation = networkingEngine.request(type, followup, context);
+						this.followupOperations.add(operation);
+						try {
+							const result = await operation.promise;
+							return {
+								url: result.uri,
+								method: result.originalRequest.method,
+								headers: result.headers,
+								data: result.data
+							};
+						} finally {
+							this.followupOperations.delete(operation);
+						}
+					};
+					const processed = await interceptor({
 						url: requestUri,
-						method: response.originalRequest.method,
+						method: originalRequest.method,
 						headers: response.headers,
 						data: response.data,
-						makeRequest: async (url: string, headers: Record<string, string>) => {
-							const retryParameters = this.player!.getConfiguration().streaming.retryParameters;
-							const redirectRequest = shaka.net.NetworkingEngine.makeRequest(
-								[url],
-								retryParameters
-							);
-							Object.assign(redirectRequest.headers, headers);
-
-							const requestOperation = networkingEngine.request(type, redirectRequest, context);
-							const redirectResponse = await requestOperation.promise;
-
-							return {
-								url: redirectResponse.uri,
-								method: redirectResponse.originalRequest.method,
-								headers: redirectResponse.headers,
-								data: redirectResponse.data
-							};
-						}
+						makeRequest
 					});
+					if (!policyOnly) return processed;
+
+					// googlevideo applies the policy above and waits before constructing
+					// the next SABR request. Shaka needs media for this logical request.
+					const original = this.originalRequests.get(originalRequest);
+					if (!original)
+						throw createRecoverableError('SABR policy response has no original request');
+					return makeRequest(original.uri, original.range ? { Range: original.range } : {});
 				} catch (error) {
 					if (error instanceof shaka.util.Error) throw error;
 
@@ -706,8 +785,13 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
 			controller.abort();
 		}
 		this.abortControllers.clear();
+		for (const operation of this.followupOperations) {
+			void operation.abort();
+		}
+		this.followupOperations.clear();
 
 		this.streamProtectionHandler = undefined;
+		this.mediaDeliveredHandler = undefined;
 
 		if (this.player) {
 			const networkingEngine = this.player.getNetworkingEngine();

@@ -10,6 +10,7 @@ import {
 	invidiousInstanceStore,
 	materialiousBackendStore,
 	playlistCacheStore,
+	personalPlaylistsCacheStore,
 	rawMasterKeyStore,
 	searchCacheStore
 } from './store';
@@ -20,7 +21,7 @@ import { Browser } from '@capacitor/browser';
 import { clearFeedYTjs } from './api/youtubejs/subscriptions';
 import { ensureNoTrailingSlash } from './utils';
 import { isMaterialiousAccountActive, isYTBackend } from './backend';
-import { deleteKeyValue, getKeyValue } from './api/backend/keyvalue';
+import { deleteKeyValue, getKeyValue, type KeyValue } from './api/backend/keyvalue';
 import semver from 'semver';
 import { configBackend } from './api/backend';
 import { backendFetch } from './api/backend/request';
@@ -34,6 +35,7 @@ export function clearCaches() {
 	feedCacheStore.set({});
 	searchCacheStore.set({});
 	playlistCacheStore.set({});
+	personalPlaylistsCacheStore.set(null);
 	channelCacheStore.set({});
 }
 
@@ -44,7 +46,7 @@ export function authProtected() {
 }
 
 async function removeAuthFromBackend() {
-	if (!get(rawMasterKeyStore)) return;
+	if (!isMaterialiousAccountActive()) return;
 
 	await deleteKeyValue('authToken');
 }
@@ -63,15 +65,32 @@ export async function syncAuthTokenFromCloud(): Promise<void> {
 
 	if (!isMaterialiousAccountActive()) return;
 
+	// A session already held on this device wins. Reads can resolve out of
+	// order (sign-in and layout), and an unreadable or empty remote value must
+	// not wipe a link that still works.
+	if (get(invidiousAuthStore)) return;
+
+	let authTokenFromCloud: KeyValue | null;
 	try {
-		const authTokenFromCloud = await getKeyValue('authToken');
-		if (typeof authTokenFromCloud === 'string')
-			invidiousAuthStore.set(JSON.parse(authTokenFromCloud));
-		else invidiousAuthStore.set(null);
+		authTokenFromCloud = await getKeyValue('authToken');
 	} catch {
 		// Remote Materialious instance is unreachable; log out of the account.
 		authTokenStore.set(undefined);
 		rawMasterKeyStore.set(undefined);
+		invidiousAuthStore.set(null);
+		return;
+	}
+
+	if (typeof authTokenFromCloud !== 'string') {
+		invidiousAuthStore.set(null);
+		return;
+	}
+
+	try {
+		invidiousAuthStore.set(JSON.parse(authTokenFromCloud));
+	} catch {
+		// The stored token cannot be decrypted or parsed on this device; treat
+		// the account as having no Invidious link until it is set again.
 		invidiousAuthStore.set(null);
 	}
 }
@@ -127,7 +146,10 @@ export async function goToInvidiousLogin() {
 		path.search = searchParams.toString();
 		await Browser.open({ url: path.toString() });
 	} else {
-		searchParams.set('callback_url', `${location.origin}${resolve('/invidious/auth')}`);
+		searchParams.set(
+			'callback_url',
+			`${location.origin}${resolve('/(app)/login/invidious/callback')}`
+		);
 		path.search = searchParams.toString();
 		document.location.href = path.toString();
 	}
@@ -174,7 +196,7 @@ export function shouldAttemptAutoLogin(currentPathname: string): boolean {
 	if (!get(invidiousInstanceStore)) return false;
 
 	// Never fire while we're mid-callback on the token-authorization return path.
-	if (currentPathname === resolve('/invidious/auth')) return false;
+	if (currentPathname === resolve('/(app)/login/invidious/callback')) return false;
 
 	if (hasAutoLoginBeenAttemptedThisSession()) return false;
 
@@ -199,11 +221,12 @@ export async function attemptAutoLogin(currentPathname: string): Promise<void> {
 }
 
 export async function logout() {
-	await (get(rawMasterKeyStore) ? materialiousLogout : invidiousLogout)();
+	await (isMaterialiousAccountActive() ? materialiousLogout : invidiousLogout)();
 }
 
 export async function invidiousLogout() {
 	invidiousAuthStore.set(null);
+	clearCaches();
 	await removeAuthFromBackend();
 
 	goto(resolve('/(app)'));
@@ -220,6 +243,9 @@ export async function materialiousLogout() {
 		});
 		authTokenStore.set(undefined);
 		rawMasterKeyStore.set(undefined);
+		// `invidiousAuthStore` is persisted in this browser, so a shared device
+		// would otherwise hand the linked Invidious session to the next user.
+		invidiousAuthStore.set(null);
 		clearCaches();
 	}
 

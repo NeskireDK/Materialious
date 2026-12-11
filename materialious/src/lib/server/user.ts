@@ -7,6 +7,8 @@ import {
 import { Op } from 'sequelize';
 import crypto from 'crypto';
 import { error } from '@sveltejs/kit';
+import { USERNAME_TAKEN } from '#lib/auth/userCreateError';
+import { hashLoginHash, loginHashMatches } from './password';
 
 export class User {
 	data: UserTableModel;
@@ -19,23 +21,8 @@ export class User {
 		return this.data.id;
 	}
 
-	public get publicPasswordSalts() {
-		return {
-			decryptionKeySalt: this.data.decryptionKeySalt,
-			passwordSalt: this.data.passwordSalt
-		};
-	}
-
-	private get userWhere() {
-		return {
-			where: {
-				[Op.or]: [{ id: this.data.id }, { username: this.data.username }]
-			}
-		};
-	}
-
 	async delete() {
-		await getSequelize().UserTable.destroy(this.userWhere);
+		await deleteUserAndData(this.id);
 	}
 
 	async subscriptionRssUpdated(id: string) {
@@ -62,7 +49,8 @@ export class User {
 	async removeSubscription(id: string) {
 		await getSequelize().ChannelSubscriptionTable.destroy({
 			where: {
-				id
+				id,
+				UserId: this.id
 			}
 		});
 	}
@@ -71,7 +59,8 @@ export class User {
 		return (
 			(await getSequelize().ChannelSubscriptionTable.count({
 				where: {
-					id
+					id,
+					UserId: this.id
 				}
 			})) > 0
 		);
@@ -80,7 +69,7 @@ export class User {
 	async subscriptions(): Promise<ChannelSubscriptionModel[]> {
 		const subscriptions = await getSequelize().ChannelSubscriptionTable.findAll({
 			where: {
-				userId: this.data.id
+				UserId: this.id
 			}
 		});
 
@@ -102,7 +91,7 @@ export class User {
 	) {
 		await getSequelize().UserTable.update(
 			{
-				passwordHash: password.hash,
+				passwordHash: hashLoginHash(password.hash),
 				passwordSalt: password.salt,
 				decryptionKeySalt,
 				masterKeyCipher: masterKey.cipher,
@@ -185,7 +174,7 @@ export async function createUser(user: CreateUser): Promise<User> {
 	const createdUser = {
 		id,
 		username: user.username,
-		passwordHash: user.password.hash,
+		passwordHash: hashLoginHash(user.password.hash),
 		passwordSalt: user.password.salt,
 		created: new Date(),
 		decryptionKeySalt: user.decryptionKeySalt,
@@ -202,13 +191,20 @@ export async function createUser(user: CreateUser): Promise<User> {
 	}
 
 	if (!userCreated) {
-		throw error(400);
+		throw error(409, USERNAME_TAKEN);
 	}
 
 	return new User(createdUser as UserTableModel);
 }
 
-export async function getUser(identifier: string): Promise<User> {
+export async function getUser(identifier: string | null | undefined): Promise<User> {
+	// Routes pass locals.userId, which is undefined without a valid session.
+	// Querying with it makes sequelize reject the where clause and the route
+	// answers 500; a missing identifier is an unauthenticated caller.
+	if (!identifier) {
+		throw error(401);
+	}
+
 	const user = await getSequelize().UserTable.findOne({
 		where: {
 			[Op.or]: [{ id: identifier }, { username: identifier }]
@@ -235,18 +231,36 @@ export async function authenticateUser(username: string, passwordHash: string): 
 
 	const userModel = user as UserTableModel;
 
-	const textEncoder = new TextEncoder();
-
-	// Password is hashed in the browser, so if db is leaked it doesn't matter.
-	// Timing safe equal used to stop timing attacks when comparing strings.
-	if (
-		crypto.timingSafeEqual(
-			textEncoder.encode(passwordHash),
-			textEncoder.encode(userModel.passwordHash)
-		)
-	) {
+	if (loginHashMatches(passwordHash, userModel.passwordHash)) {
 		return new User(userModel);
 	}
 
 	throw error(404);
+}
+
+// Rows in child tables are removed explicitly rather than relying on database
+// cascades: hasMany defaults to ON DELETE SET NULL, which leaves the user's
+// encrypted data behind with no owner.
+export async function deleteUserAndData(userId: string): Promise<void> {
+	const db = getSequelize();
+	await db.sequelize.transaction(async (transaction) => {
+		const playlists = await db.UserPlaylistTable.findAll({
+			where: { UserId: userId },
+			attributes: ['id'],
+			transaction
+		});
+		const playlistIds = playlists.map((playlist) => playlist.get('id') as string);
+		if (playlistIds.length > 0) {
+			await db.UserPlaylistVideoTable.destroy({
+				where: { playlistId: { [Op.in]: playlistIds } },
+				transaction
+			});
+		}
+		await db.UserPlaylistTable.destroy({ where: { UserId: userId }, transaction });
+		await db.ChannelSubscriptionTable.destroy({ where: { UserId: userId }, transaction });
+		await db.UserKeyValueTable.destroy({ where: { UserId: userId }, transaction });
+		await db.UserHistoryTable.destroy({ where: { UserId: userId }, transaction });
+		await db.SessionTable.destroy({ where: { UserId: userId }, transaction });
+		await db.UserTable.destroy({ where: { id: userId }, transaction });
+	});
 }

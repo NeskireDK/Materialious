@@ -97,6 +97,9 @@ export interface Ytjs {
 	video: YT.VideoInfo;
 	clientPlaybackNonce: string;
 	rawApiResponse: ApiResponse;
+	playbackPoToken?: string;
+	/** When `playbackPoToken` was minted (epoch ms). */
+	playbackPoTokenMintedAt?: number;
 }
 
 export type FallbackPatches = 'youtubejs' | 'piped';
@@ -124,6 +127,7 @@ export interface VideoPlay extends Video {
 	storyboards?: StoryBoard[];
 	ytjs?: Ytjs;
 	fallbackPatch?: FallbackPatches;
+	playbackUnavailable?: true;
 }
 
 export interface StoryBoard {
@@ -272,7 +276,7 @@ export interface HashTag {
 	videoCount: number;
 }
 
-export type Notification = VideoBase;
+export type Notification = Video;
 
 export interface Feed {
 	notifications: Notification[];

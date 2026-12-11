@@ -15,6 +15,7 @@ export {
 	playerDefaultQualityStore,
 	playerAutoplayNextByDefaultStore,
 	playerYouTubeJsFallback,
+	playerYouTubeEmbedFallback,
 	playerYouTubeJsAlways,
 	playerAndroidAutoFullscreen,
 	playerAndroidRotateOnTilt,
@@ -51,12 +52,13 @@ export {
 	interfaceAutoExpandDesc,
 	interfaceHideShorts,
 	interfaceAutoExpandChapters,
+	interfaceWatchOnYouTubeButton,
 	interfaceAmoledTheme,
 	interfaceDisplayThumbnailAvatars,
 	interfaceDefaultPage,
 	interfaceSearchHistoryEnabled,
 	interfaceAllowInsecureRequests,
-	interfaceDisableAutoUpdate,
+	interfaceCustomTitleBar,
 	interfaceAndroidUseNativeShare,
 	interfaceAdvancedThemingStore,
 	interfaceBorderRadiusStore,
@@ -65,7 +67,12 @@ export {
 	interfaceMobileBackButtonStore,
 	hideSearchStore
 } from './interface';
-export { invidiousInstanceStore, backendInUseStore, invidiousAuthStore } from './invidious';
+export {
+	invidiousInstanceStore,
+	backendInUseStore,
+	invidiousAuthStore,
+	notificationsClearedAtStore
+} from './invidious';
 export { returnYtDislikesStore, returnYTDislikesInstanceStore } from './ryd';
 export {
 	engineCullYTStore,
@@ -85,7 +92,7 @@ export {
 	disableSettingsSyncStore,
 	configBackendCache
 } from './backend';
-export { watchHistoryEnabledStore, poTokenCacheStore } from './misc';
+export { watchHistoryEnabledStore } from './misc';
 export {
 	sponsorBlockStore,
 	sponsorBlockUrlStore,

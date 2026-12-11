@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { getPublicEnv } from '#lib/env';
 	import {
 		darkModeStore,
 		interfaceAdvancedThemingStore,
@@ -43,6 +42,7 @@
 	import { configBackendCache } from '#lib/stores/backend';
 	import { isOwnBackend } from '#lib/shared/index';
 	import Update from '#lib/components/settings/Update.svelte';
+	import { isDesktopUpdateBuild, isTvUpdateBuild } from '#lib/updater';
 	import BrowserCompanionRequired from '#lib/components/access/BrowserCompanionRequired.svelte';
 
 	let { children } = $props();
@@ -133,6 +133,8 @@
 					username: username,
 					token: token
 				});
+
+				goto(resolve('/(app)'));
 			}
 		}
 	});
@@ -221,6 +223,6 @@
 	{@render children?.()}
 {/if}
 
-{#if getPublicEnv('ANDROID_TV_BUILD') === 'true'}
+{#if isTvUpdateBuild() || isDesktopUpdateBuild()}
 	<Update promptMode />
 {/if}

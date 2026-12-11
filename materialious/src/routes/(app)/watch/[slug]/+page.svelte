@@ -10,6 +10,7 @@
 	import {
 		interfaceAutoExpandChapters,
 		interfaceAutoExpandComments,
+		interfaceWatchOnYouTubeButton,
 		personalPlaylistsCacheStore,
 		playerLoadingStore,
 		playerMiniplayerEnabled,
@@ -24,10 +25,11 @@
 		filterContentListStore,
 		sleepTimerStore
 	} from '#lib/store';
-	import ui from 'beercss';
 	import { onDestroy, tick, untrack } from 'svelte';
 	import { Capacitor } from '@capacitor/core';
-	import { _ } from '#lib/i18n/index';
+	import { Haptics } from '@capacitor/haptics';
+	import { Motion } from '@capacitor/motion';
+	import { _, locale } from '#lib/i18n/index';
 	import { get } from 'svelte/store';
 	import Author from '#lib/components/Author.svelte';
 	import Description from '#lib/components/watch/Description.svelte';
@@ -45,6 +47,7 @@
 	import PageLoading from '#lib/components/PageLoading.svelte';
 	import Download from '#lib/components/watch/Download.svelte';
 	import SleepTimer from '#lib/components/watch/SleepTimer.svelte';
+	import { sleepTimerShakeToReset, sleepTimerVibrateBeforeEnd } from '#lib/stores/player';
 	import { getPlatform } from '#lib/platform.ts';
 
 	let { data = $bindable() }: { data: any } = $props();
@@ -74,9 +77,88 @@
 		});
 	});
 
-	let pauseTimerSeconds: number = $state(0);
+	const showAndroidSleepTimerOptions = getPlatform() === 'android';
+	const pauseTimerWarningMs = 10_000;
+	const shakeAcceleration = 13; // m/s² without gravity
+	const shakeWindowMs = 500;
+	const shakeCooldownMs = 1_000;
+
+	let pauseTimerDuration = 0;
 	let pauseTimerRemaining: number = $state(0);
-	let pauseTimerInterval: ReturnType<typeof setTimeout> | undefined;
+	let pauseTimerEndsAt = $state(0);
+	let pauseTimerWarningVibrated = false;
+	let pauseTimerInterval: ReturnType<typeof setInterval> | undefined;
+	let pauseTimeout: ReturnType<typeof setTimeout> | undefined;
+	let pauseTimerDialog: HTMLDialogElement | undefined = $state();
+
+	const pauseTimerActive = $derived(pauseTimerEndsAt > 0);
+	const canSetPauseTimer = $derived(
+		Number.isFinite(data.video?.lengthSeconds) &&
+			data.video.lengthSeconds > 0 &&
+			!data.video.liveNow &&
+			!data.video.premium &&
+			!hasPremiere()
+	);
+
+	$effect(() => {
+		const endsAt = pauseTimerEndsAt;
+		if (!showAndroidSleepTimerOptions || !$sleepTimerVibrateBeforeEnd || !endsAt) return;
+
+		const warningTimeout = setTimeout(
+			() => {
+				if (pauseTimerWarningVibrated || pauseTimerEndsAt !== endsAt || Date.now() >= endsAt)
+					return;
+				pauseTimerWarningVibrated = true;
+				void Haptics.vibrate().catch((error) =>
+					console.warn('Sleep timer vibration failed', error)
+				);
+			},
+			Math.max(0, endsAt - Date.now() - pauseTimerWarningMs)
+		);
+		return () => clearTimeout(warningTimeout);
+	});
+
+	$effect(() => {
+		if (!showAndroidSleepTimerOptions || !$sleepTimerShakeToReset || !pauseTimerActive) return;
+
+		let disposed = false;
+		let listener: Awaited<ReturnType<typeof Motion.addListener>> | undefined;
+		let lastPeak: { x: number; y: number; z: number; at: number } | undefined;
+		let lastReset = -Infinity;
+
+		void Motion.addListener('accel', ({ acceleration }) => {
+			if (disposed || !acceleration || Date.now() >= pauseTimerEndsAt) return;
+			const { x, y, z } = acceleration;
+			if (x == null || y == null || z == null || Math.hypot(x, y, z) < shakeAcceleration) return;
+
+			const now = performance.now();
+			if (now - lastReset < shakeCooldownMs) return;
+
+			const previous = lastPeak;
+			lastPeak = { x, y, z, at: now };
+			// A shake has two strong movements in opposite directions.
+			if (
+				!previous ||
+				now - previous.at > shakeWindowMs ||
+				x * previous.x + y * previous.y + z * previous.z >= 0
+			)
+				return;
+
+			lastPeak = undefined;
+			lastReset = now;
+			setPauseTimer(pauseTimerDuration);
+		})
+			.then((handle) => {
+				if (disposed) return handle.remove();
+				listener = handle;
+			})
+			.catch((error) => console.warn('Sleep timer motion listener unavailable', error));
+
+		return () => {
+			disposed = true;
+			void listener?.remove();
+		};
+	});
 
 	let showTranscript = $state(false);
 
@@ -101,9 +183,8 @@
 			playerPlaylistHistory.set([data.video.videoId, ...$playerPlaylistHistory]);
 
 			if ($sleepTimerStore && $sleepTimerStore.remaining > 0) {
-				pauseTimerSeconds = $sleepTimerStore.duration;
-				pauseTimerRemaining = $sleepTimerStore.remaining;
-				setPauseTimer();
+				const { duration, remaining, warningVibrated } = $sleepTimerStore;
+				setPauseTimer(duration, remaining, warningVibrated);
 			}
 		} else {
 			sleepTimerStore.set(undefined);
@@ -199,7 +280,7 @@
 				playerLoadingStore.set(false);
 			}
 
-			if (data.video) {
+			if (data.video && !data.video.playbackUnavailable) {
 				if ($playerState?.playerElement) {
 					load($playerState);
 				} else {
@@ -253,8 +334,13 @@
 		// Reset title when page left.
 		document.title = 'Materialious';
 
-		if (data.playlistId && pauseTimerSeconds > 0) {
-			sleepTimerStore.set({ duration: pauseTimerSeconds, remaining: pauseTimerRemaining });
+		if (data.playlistId) {
+			const remaining = Math.ceil((pauseTimerEndsAt - Date.now()) / 1000);
+			sleepTimerStore.set(
+				remaining > 0
+					? { duration: pauseTimerDuration, remaining, warningVibrated: pauseTimerWarningVibrated }
+					: undefined
+			);
 		}
 
 		clearPauseTimer();
@@ -331,31 +417,40 @@
 		playerTheatreModeIsActive.set(!$playerTheatreModeIsActive);
 	}
 
-	let pauseTimeout: ReturnType<typeof setTimeout> | undefined = $state();
-	function setPauseTimer() {
-		if (pauseTimeout) clearTimeout(pauseTimeout);
-		if (pauseTimerInterval) clearInterval(pauseTimerInterval);
+	function setPauseTimer(duration: number, remaining = duration, warningVibrated = false) {
+		clearTimeout(pauseTimeout);
+		clearInterval(pauseTimerInterval);
+		pauseTimerDuration = duration;
+		pauseTimerRemaining = Math.ceil(remaining);
+		pauseTimerWarningVibrated = warningVibrated;
+		pauseTimerEndsAt = Date.now() + remaining * 1000;
 
-		if (pauseTimerRemaining > 0) {
-			pauseTimeout = setTimeout(() => {
-				playerElement?.pause();
-				addToast({ data: { text: $_('player.pauseTimerFinished'), icon: 'snooze' } });
-				pauseTimerSeconds = 0;
-				pauseTimerRemaining = 0;
-				if (pauseTimerInterval) clearInterval(pauseTimerInterval);
-				sleepTimerStore.set(undefined);
-			}, pauseTimerRemaining * 1000);
+		pauseTimeout = setTimeout(() => {
+			playerElement?.pause();
+			addToast({ data: { text: $_('player.pauseTimerFinished'), icon: 'snooze' } });
+			disablePauseTimer();
+		}, remaining * 1000);
 
-			pauseTimerInterval = setInterval(() => {
-				pauseTimerRemaining = Math.max(0, pauseTimerRemaining - 1);
-			}, 1000);
-		}
+		pauseTimerInterval = setInterval(() => {
+			pauseTimerRemaining = Math.max(0, Math.ceil((pauseTimerEndsAt - Date.now()) / 1000));
+		}, 1000);
+	}
+
+	function addPauseTimer(seconds: number) {
+		const remaining = Math.max(0, (pauseTimerEndsAt - Date.now()) / 1000);
+		setPauseTimer(remaining > 0 ? pauseTimerDuration : seconds, remaining + seconds);
+	}
+
+	function disablePauseTimer() {
+		clearPauseTimer();
+		sleepTimerStore.set(undefined);
 	}
 
 	function clearPauseTimer() {
-		if (pauseTimeout) clearTimeout(pauseTimeout);
-		if (pauseTimerInterval) clearInterval(pauseTimerInterval);
-		pauseTimerSeconds = 0;
+		clearTimeout(pauseTimeout);
+		clearInterval(pauseTimerInterval);
+		pauseTimerEndsAt = 0;
+		pauseTimerDuration = 0;
 		pauseTimerRemaining = 0;
 	}
 </script>
@@ -368,7 +463,7 @@
 
 {#if !loaded}
 	<PageLoading />
-{:else}
+{:else if !data.video.playbackUnavailable}
 	<div class="grid no-padding">
 		<div
 			class={`s12 m12 l${$playerTheatreModeIsActive || $playerIsInWindowFullscreen ? '12' : '9'}`}
@@ -392,89 +487,110 @@
 
 			<h5 class="no-margin">{letterCase(data.video.title)}</h5>
 
-			<div class="grid no-padding">
-				<div class="s12 m12 l7" style="height: 100%;display: flex;align-items: center;">
+			<div class="video-meta">
+				<div class="video-author">
 					<Author channel={data.video} />
 				</div>
-				<div class="s12 m12 l5 video-actions">
-					<div>
-						<LikesDislikes video={data.video} {returnYTDislikes} />
+				<div class="video-actions">
+					<div class="video-actions-row">
+						<div class="video-likes">
+							<LikesDislikes video={data.video} {returnYTDislikes} />
+						</div>
 
-						<button
-							onclick={toggleTheatreMode}
-							class="m l"
-							class:surface-container-highest={!$playerTheatreModeIsActive}
-						>
-							<i>width_wide</i>
-							<div class="tooltip">{$_('player.theatreMode')}</div>
-						</button>
-						{#if data.video.lengthSeconds > 360 && !data.video.hlsUrl}
+						<div class="video-buttons">
 							<button
-								onclick={() => ui('#pause-timer')}
-								class:primary={pauseTimerSeconds > 0}
-								class:surface-container-highest={pauseTimerSeconds === 0}
+								onclick={toggleTheatreMode}
+								class="m l"
+								class:surface-container-highest={!$playerTheatreModeIsActive}
 							>
-								<i>snooze</i>
-								{#if pauseTimerSeconds > 0}
-									<span class="small-text">{humanizeSeconds(pauseTimerRemaining)}</span>
-								{/if}
-								<div class="tooltip">{$_('player.pauseTimer')}</div>
+								<i>width_wide</i>
+								<div class="tooltip">{$_('player.theatreMode')}</div>
 							</button>
-						{/if}
-						<button
-							onclick={() => (
-								(showTranscript = !showTranscript),
-								playerTheatreModeIsActive.set(false)
-							)}
-							class:surface-container-highest={!showTranscript}
-						>
-							<i>description</i>
-							<div class="tooltip">
-								{$_('transcript')}
-							</div>
-						</button>
-						<Share
-							includePromptText={$_('player.share.includeTimestamp')}
-							shares={[
-								{
-									type: 'materialious',
-									path: resolve('/(app)/watch/[slug]', { slug: data.video.videoId }),
-									param: {
-										key: 'time',
-										value: () => Math.round(playerCurrentTime)
+							{#if canSetPauseTimer || pauseTimerRemaining > 0}
+								<button
+									onclick={() => pauseTimerDialog?.showModal()}
+									aria-label={$_('player.pauseTimer')}
+									aria-haspopup="dialog"
+									class:primary={pauseTimerRemaining > 0}
+									class:surface-container-highest={pauseTimerRemaining === 0}
+								>
+									<i aria-hidden="true">snooze</i>
+									{#if pauseTimerRemaining > 0}
+										<span class="small-text">{humanizeSeconds(pauseTimerRemaining, $locale)}</span>
+									{/if}
+									<div class="tooltip">{$_('player.pauseTimer')}</div>
+								</button>
+							{/if}
+							<button
+								onclick={() => (
+									(showTranscript = !showTranscript),
+									playerTheatreModeIsActive.set(false)
+								)}
+								class:surface-container-highest={!showTranscript}
+							>
+								<i>description</i>
+								<div class="tooltip">
+									{$_('transcript')}
+								</div>
+							</button>
+							<Share
+								includePromptText={$_('player.share.includeTimestamp')}
+								shares={[
+									{
+										type: 'materialious',
+										path: resolve('/(app)/watch/[slug]', { slug: data.video.videoId }),
+										param: {
+											key: 'time',
+											value: () => Math.round(playerCurrentTime)
+										}
+									},
+									{
+										type: 'invidious',
+										path: `/watch?v=${data.video.videoId}`,
+										param: {
+											key: 't',
+											value: () => Math.round(playerCurrentTime)
+										}
+									},
+									{
+										type: 'invidious redirect',
+										path: `/watch?v=${data.video.videoId}`,
+										param: {
+											key: 't',
+											value: () => Math.round(playerCurrentTime)
+										}
+									},
+									{
+										type: 'youtube',
+										path: `/watch?v=${data.video.videoId}`,
+										param: {
+											key: 't',
+											value: () => Math.round(playerCurrentTime)
+										}
 									}
-								},
-								{
-									type: 'invidious',
-									path: `/watch?v=${data.video.videoId}`,
-									param: {
-										key: 't',
-										value: () => Math.round(playerCurrentTime)
-									}
-								},
-								{
-									type: 'invidious redirect',
-									path: `/watch?v=${data.video.videoId}`,
-									param: {
-										key: 't',
-										value: () => Math.round(playerCurrentTime)
-									}
-								},
-								{
-									type: 'youtube',
-									path: `/watch?v=${data.video.videoId}`,
-									param: {
-										key: 't',
-										value: () => Math.round(playerCurrentTime)
-									}
-								}
-							]}
-							iconOnly={true}
-							style="margin: 0;"
-						/>
-						<Download video={data.video} />
+								]}
+								iconOnly={true}
+								style="margin: 0;"
+							/>
+							<Download video={data.video} />
 
-						<PlaylistManager mode="toggle" videoId={data.video.videoId} />
+							<PlaylistManager mode="toggle" videoId={data.video.videoId} />
+
+							{#if $interfaceWatchOnYouTubeButton}
+								<button
+									class="surface-container-highest"
+									onclick={() =>
+										window.open(
+											`https://www.youtube.com/watch?v=${data.video.videoId}`,
+											'_blank',
+											'noopener,noreferrer'
+										)}
+								>
+									<i>open_in_new</i>
+									<div class="tooltip">{$_('player.watchOnYouTube')}</div>
+								</button>
+							{/if}
+						</div>
 					</div>
 				</div>
 			</div>
@@ -642,7 +758,16 @@
 		{/if}
 	</div>
 
-	<SleepTimer bind:pauseTimerSeconds bind:pauseTimerRemaining {setPauseTimer} {clearPauseTimer} />
+	{#if canSetPauseTimer || pauseTimerRemaining > 0}
+		<SleepTimer
+			bind:dialog={pauseTimerDialog}
+			showAndroidOptions={showAndroidSleepTimerOptions}
+			videoDuration={data.video.lengthSeconds}
+			{pauseTimerRemaining}
+			{addPauseTimer}
+			{disablePauseTimer}
+		/>
+	{/if}
 {/if}
 
 <style>
@@ -664,24 +789,86 @@
 		margin-top: calc(var(--video-player-height) * -1);
 	}
 
+	/* Author and actions share a line when they fit; otherwise the actions
+	   wrap below the author instead of overflowing into the sidebar. */
+	.video-meta {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.5rem 1rem;
+		margin-block: 0.5rem;
+	}
+
+	.video-author {
+		display: flex;
+		align-items: center;
+		min-width: 0;
+	}
+
 	.video-actions {
 		display: flex;
 		align-items: center;
 		justify-content: flex-end;
+		max-width: 100%;
+		min-width: 0;
 	}
 
 	.video-placeholder {
 		height: 50vh;
 	}
 
-	.video-actions button {
-		margin-left: 0;
+	.video-actions-row,
+	.video-buttons {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.5rem;
+		max-width: 100%;
+		min-width: 0;
 	}
 
-	@media screen and (max-width: 1200px) {
-		.video-actions {
-			align-items: flex-start;
-			flex-direction: column;
+	.video-actions-row {
+		padding-block: 0.3em;
+	}
+
+	/* Spacing comes from `gap`; buttons from child components (LikesDislikes,
+	   Share, Download, PlaylistManager) carry their own margins, so reset them all here. */
+	.video-likes > :global(button),
+	.video-buttons > :global(button) {
+		margin: 0;
+		flex-shrink: 0;
+	}
+
+	/* Small screens: likes/dislikes get their own line, and the other actions
+	   fill the row below it, shrinking (smaller padding, tighter gap) so every
+	   action stays visible on one line. */
+	@media screen and (max-width: 600px) {
+		.video-actions,
+		.video-actions-row,
+		.video-buttons {
+			width: 100%;
+		}
+
+		.video-buttons {
+			flex-wrap: nowrap;
+			gap: 0.25rem;
+		}
+
+		.video-buttons > :global(button) {
+			flex: 1 1 auto;
+			min-inline-size: 0;
+			padding-inline: 0.5rem;
+		}
+	}
+
+	@media screen and (max-width: 400px) {
+		.video-buttons {
+			gap: 0.125rem;
+		}
+
+		.video-buttons > :global(button) {
+			padding-inline: 0.25rem;
 		}
 	}
 

@@ -1,14 +1,19 @@
 import { authenticateUser } from '#lib/server/user';
 import { error } from '@sveltejs/kit';
 import z from 'zod';
+import { requireTwoFactorIfEnabled } from '#lib/server/twoFactor';
 import { isOwnBackend } from '#lib/shared/index';
-import { generateAuthToken, setAuthCookie } from '#lib/server/misc';
+import { createSession, setSessionCookie } from '#lib/server/session';
 import { captchaPayload, verifyCaptcha } from '#lib/server/captcha';
 
 const zUserLogin = z.object({
 	username: z.string(),
 	passwordHash: z.string(),
-	captchaPayload: captchaPayload.nullable()
+	captchaPayload: captchaPayload.nullable(),
+	twoFactorToken: z
+		.string()
+		.regex(/^[0-9]{6}$/)
+		.optional()
 });
 
 export async function POST({ request, cookies, locals }) {
@@ -16,7 +21,7 @@ export async function POST({ request, cookies, locals }) {
 		throw error(500);
 	}
 
-	const userLogin = zUserLogin.safeParse(await request.json());
+	const userLogin = zUserLogin.safeParse(await request.json().catch(() => null));
 
 	if (!userLogin.success) throw error(401);
 
@@ -31,11 +36,21 @@ export async function POST({ request, cookies, locals }) {
 
 	const userModel = await authenticateUser(userLogin.data.username, userLogin.data.passwordHash);
 
-	setAuthCookie(userModel.id, cookies);
+	const twoFactorResponse = await requireTwoFactorIfEnabled(
+		userModel.data,
+		userLogin.data.twoFactorToken
+	);
+	if (twoFactorResponse) return twoFactorResponse;
 
-	return Response.json({
-		token: generateAuthToken(userModel.id),
-		masterKeyCipher: userModel.data.masterKeyCipher,
-		masterKeyNonce: userModel.data.masterKeyNonce
-	});
+	const token = await createSession(userModel.id);
+	setSessionCookie(token, cookies);
+
+	return Response.json(
+		{
+			token,
+			masterKeyCipher: userModel.data.masterKeyCipher,
+			masterKeyNonce: userModel.data.masterKeyNonce
+		},
+		{ headers: { 'Cache-Control': 'no-store' } }
+	);
 }

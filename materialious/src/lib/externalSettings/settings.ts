@@ -34,6 +34,7 @@ import {
 	themeColorStore,
 	autoLoginStore,
 	interfaceAutoExpandChapters,
+	interfaceWatchOnYouTubeButton,
 	playerDefaultPlaybackSpeed,
 	playerCCByDefault,
 	playerMiniplayerEnabled,
@@ -46,7 +47,7 @@ import {
 	engineCooldownYTStore,
 	engineCullYTStore,
 	interfaceAllowInsecureRequests,
-	interfaceDisableAutoUpdate,
+	interfaceCustomTitleBar,
 	interfaceAndroidUseNativeShare,
 	playerAndroidPauseOnNetworkChange,
 	playerAndroidAutoFullscreen,
@@ -54,6 +55,7 @@ import {
 	playerAndroidLockOrientation,
 	playerAndroidAutoPip,
 	playerYouTubeJsFallback,
+	playerYouTubeEmbedFallback,
 	playerYouTubeJsAlways,
 	interfaceSearchHistoryEnabled,
 	playerPreferredVolumeStore,
@@ -87,7 +89,8 @@ export const zChapterMode = z.enum(['automatic', 'manual', 'timeline']);
 export const zChapterModeRecord = z.record(z.string(), zChapterMode.optional());
 export const zAuth = z.object({
 	username: z.string(),
-	token: z.string()
+	token: z.string(),
+	instance: z.string().optional()
 });
 export const zThemeColors = z.record(
 	z.string().refine((val) => SUPPORTED_THEME_KEYS.includes(val), {
@@ -275,6 +278,11 @@ export const persistedStores: PersistedStore<any>[] = [
 		schema: zBoolean
 	},
 	{
+		name: 'watchOnYouTubeButton',
+		store: interfaceWatchOnYouTubeButton,
+		schema: zBoolean
+	},
+	{
 		name: 'defaultPlaybackSpeed',
 		store: playerDefaultPlaybackSpeed,
 		schema: zNumber
@@ -331,6 +339,12 @@ export const persistedStores: PersistedStore<any>[] = [
 		name: 'preserveTranslation',
 		store: interfacePreserveTranslation,
 		schema: zBoolean
+	},
+	{
+		name: 'customTitleBar',
+		store: interfaceCustomTitleBar,
+		schema: zBoolean,
+		excludeFromBookmarklet: true
 	},
 	{
 		name: 'showMobileBackButton',
@@ -395,12 +409,6 @@ function registerBackendStores() {
 		excludeFromBookmarklet: true
 	});
 	persistedStores.push({
-		name: 'disableAutoUpdate',
-		store: interfaceDisableAutoUpdate,
-		schema: zString,
-		excludeFromBookmarklet: true
-	});
-	persistedStores.push({
 		name: 'androidUseNativeShare',
 		store: interfaceAndroidUseNativeShare,
 		schema: zString,
@@ -445,6 +453,12 @@ function registerBackendStores() {
 		name: 'youTubeJsAlways',
 		store: playerYouTubeJsAlways,
 		schema: zBoolean
+	});
+	persistedStores.push({
+		name: 'youTubeEmbedFallback',
+		store: playerYouTubeEmbedFallback,
+		schema: zBoolean,
+		excludeFromBookmarklet: true
 	});
 }
 
