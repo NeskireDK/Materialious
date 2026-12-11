@@ -6,13 +6,11 @@ import {
 import type shaka from 'shaka-player/dist/shaka-player.ui';
 import { ShakaPlayerAdapter } from './ShakaPlayerAdapter';
 import { Constants, YT } from 'youtubei.js';
-import { get } from 'svelte/store';
-import { poTokenCacheStore } from '#lib/store';
 import { buildSabrFormat } from 'googlevideo/utils';
 import { isUnrestrictedPlatform } from '#lib/backend';
 import { mintPoTokenForVideo } from '#lib/api/youtubejs/video';
+import { PlaybackPoTokenSession } from './poTokenSession';
 
-const ATTESTATION_RETRIES = 3;
 const PLAYER_RELOAD_RETRIES = 3;
 const PO_TOKEN_REFRESH_COOLDOWN_MS = 15_000;
 
@@ -31,82 +29,54 @@ function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// Primes BotGuard attestation state, without it SABR servers may
-// silently stop sending media mid-playback until the user seeks.
-// https://github.com/LuanRT/YouTube.js/issues/1121
-async function primeSabrAttestation(video: VideoPlay): Promise<void> {
-	if (!video.ytjs) return;
-
-	for (let attempt = 0; attempt < ATTESTATION_RETRIES; attempt++) {
-		try {
-			await video.ytjs.innertube.getAttestationChallenge('ENGAGEMENT_TYPE_UNBOUND');
-			return;
-		} catch (error) {
-			if (attempt === ATTESTATION_RETRIES - 1) {
-				console.warn('[SABR] Failed to prime attestation', error);
-				return;
-			}
-
-			await sleep(500 * (attempt + 1));
-		}
-	}
-}
-
-let lastPoTokenRefresh: { videoId: string; at: number } = { videoId: '', at: 0 };
-let poTokenRefresh: { videoId: string; promise: Promise<void> } | null = null;
-
-/**
- * Re-primes attestation and mints a fresh playback PoToken. Used when the
- * SABR server signals that attestation is required (stream protection
- * status 3) and by the playback stall watchdog.
- */
-export async function refreshSabrSession(video: VideoPlay): Promise<void> {
-	if (!video.ytjs || usesManifestPlayback(video)) return;
-	// Deduplicate refreshes for the same video, but never let a refresh for a
-	// previous video block the newly playing one.
-	if (poTokenRefresh?.videoId === video.videoId) return poTokenRefresh.promise;
-
-	if (
-		lastPoTokenRefresh.videoId === video.videoId &&
-		Date.now() - lastPoTokenRefresh.at < PO_TOKEN_REFRESH_COOLDOWN_MS
-	) {
-		return;
-	}
-
-	const refreshPromise = (async () => {
-		await primeSabrAttestation(video);
-
-		// Do not leave a rejected token available if minting fails. A failed
-		// refresh must propagate and must not start the success cooldown.
-		if (get(poTokenCacheStore)?.videoId === video.videoId) poTokenCacheStore.set(undefined);
-		await mintPoTokenForVideo(video.videoId);
-
-		lastPoTokenRefresh = { videoId: video.videoId, at: Date.now() };
-	})();
-
-	const refreshEntry = { videoId: video.videoId, promise: refreshPromise };
-	poTokenRefresh = refreshEntry;
-
-	try {
-		await refreshPromise;
-	} finally {
-		if (poTokenRefresh === refreshEntry) poTokenRefresh = null;
-	}
+export interface SabrSession {
+	refresh(): Promise<void>;
+	dispose(): void;
+	isBackingOff(): boolean;
 }
 
 export async function injectSabr(
 	video: VideoPlay,
 	player: shaka.Player,
-	signal?: AbortSignal,
+	signal: AbortSignal,
 	onSegmentActivity?: (active: boolean) => void
-): Promise<SabrStreamingAdapter | null> {
+): Promise<SabrSession | null> {
 	// Live and post-live DVR manifests go straight through Shaka. Do not
 	// rewrite their media GETs into SABR/UMP POSTs or start SABR recovery.
-	if (signal?.aborted || !video.ytjs || !isUnrestrictedPlatform() || usesManifestPlayback(video))
+	if (signal.aborted || !video.ytjs || !isUnrestrictedPlatform() || usesManifestPlayback(video))
 		return null;
 
-	await primeSabrAttestation(video);
-	if (signal?.aborted) return null;
+	const { innertube, playbackPoToken, playbackPoTokenMintedAt, video: videoInfo } = video.ytjs;
+	let disposed = false;
+
+	function checkActive() {
+		signal.throwIfAborted();
+		if (disposed) throw new DOMException('Playback ended', 'AbortError');
+	}
+
+	const tokenSession = new PlaybackPoTokenSession({
+		videoId: video.videoId,
+		initialToken: playbackPoToken,
+		initialTokenMintedAt: playbackPoTokenMintedAt,
+		mint: (forceRefresh) => mintPoTokenForVideo(video.videoId, forceRefresh),
+		signal,
+		refreshCooldownMs: PO_TOKEN_REFRESH_COOLDOWN_MS,
+		log: (message, details) => {
+			// Pending/rejected attestation must be visible at the default log level.
+			const status = details?.status;
+			const level = status === 2 || status === 3 ? 'warn' : status === 1 ? 'info' : 'debug';
+			console[level](`[SABR] ${message}`, { videoId: video.videoId, ...details });
+		}
+	});
+
+	async function refresh(): Promise<void> {
+		try {
+			await tokenSession.refresh();
+		} catch (error) {
+			if (tokenSession.isActive) console.warn('[SABR] Playback token refresh failed');
+			throw error;
+		}
+	}
 
 	const shakaPlayerAdapter = new ShakaPlayerAdapter(onSegmentActivity);
 
@@ -125,48 +95,23 @@ export async function injectSabr(
 		}
 	});
 
-	let lastProtectionStatus: number | undefined;
-	shakaPlayerAdapter.setStreamProtectionHandler(async (status) => {
-		if (status !== lastProtectionStatus) {
-			// Status 2 is provisional access; receiving initial media does not
-			// prove that YouTube accepted the token. Log no token or signed URL.
-			console.debug('[SABR] Stream protection status:', status);
-			lastProtectionStatus = status;
-		}
-		if (status === 3) {
-			console.warn('[SABR] Server requested attestation, refreshing PoToken');
-			await refreshSabrSession(video);
-		}
-	});
+	shakaPlayerAdapter.setStreamProtectionHandler((status) =>
+		tokenSession.onStreamProtectionStatus(status).catch((error) => {
+			if (tokenSession.isActive) console.warn('[SABR] Playback token refresh failed');
+			throw error;
+		})
+	);
+	shakaPlayerAdapter.setMediaDeliveredHandler((bytes) => tokenSession.onMediaDelivered(bytes));
 
-	let pendingMint: Promise<string> | undefined;
-	sabrAdapter.onMintPoToken(async () => {
-		// Requests built while protection recovery runs must use its new token.
-		if (poTokenRefresh?.videoId === video.videoId) await poTokenRefresh.promise;
-		const cached = get(poTokenCacheStore);
-		if (cached?.videoId === video.videoId) return cached.poToken;
-
-		// Let Shaka retry a mint failure instead of sending an unauthenticated
-		// request, which can use up the server's protection retry budget.
-		// Audio and video can request their next segment simultaneously.
-		pendingMint ??= mintPoTokenForVideo(video.videoId);
-		try {
-			return await pendingMint;
-		} finally {
-			pendingMint = undefined;
-		}
-	});
-
-	sabrAdapter.onSnackbarMessage((snackbarMessage) => {
-		console.warn('[SABR] Server message:', snackbarMessage);
-	});
+	// Every SABR request carries the session's current token. While a
+	// replacement is being minted, requests wait for it instead of reusing the
+	// token that was just rejected.
+	sabrAdapter.onMintPoToken(() => tokenSession.getTokenForRequest());
 
 	const reloadPlayerResponse = async (
 		reloadContext: Parameters<OnReloadPlayerResponseCb>[0]
 	): Promise<void> => {
-		if (!video.ytjs) throw new Error('YouTube.js session is unavailable');
-
-		const innertube = video.ytjs.innertube;
+		checkActive();
 
 		const reloadedInfo = await innertube.actions.execute('/player', {
 			videoId: video.videoId,
@@ -180,7 +125,7 @@ export async function injectSabr(
 			}
 		});
 
-		const parsedInfo = new YT.VideoInfo([reloadedInfo], innertube.actions, video.ytjs.video.cpn);
+		const parsedInfo = new YT.VideoInfo([reloadedInfo], innertube.actions, videoInfo.cpn);
 
 		const streamingUrl = parsedInfo.streaming_data?.server_abr_streaming_url;
 		if (!streamingUrl) {
@@ -192,12 +137,13 @@ export async function injectSabr(
 			throw new Error('Unable to decipher reloaded SABR streaming URL');
 		}
 
+		checkActive();
 		sabrAdapter.setStreamingURL(decipheredUrl);
 
 		const ustreamerConfig =
 			parsedInfo.player_config?.media_common_config.media_ustreamer_request_config
 				?.video_playback_ustreamer_config ??
-			video.ytjs.video.player_config?.media_common_config.media_ustreamer_request_config
+			videoInfo.player_config?.media_common_config.media_ustreamer_request_config
 				?.video_playback_ustreamer_config;
 
 		if (ustreamerConfig) sabrAdapter.setUstreamerConfig(ustreamerConfig);
@@ -211,10 +157,10 @@ export async function injectSabr(
 				await reloadPlayerResponse(reloadContext);
 				return;
 			} catch (error) {
+				checkActive();
 				lastError = error;
 				console.warn(
-					`[SABR] Failed to reload player response (attempt ${attempt + 1}/${PLAYER_RELOAD_RETRIES})`,
-					error
+					`[SABR] Failed to reload player response (attempt ${attempt + 1}/${PLAYER_RELOAD_RETRIES})`
 				);
 
 				if (attempt < PLAYER_RELOAD_RETRIES - 1) {
@@ -226,26 +172,33 @@ export async function injectSabr(
 		throw lastError instanceof Error ? lastError : new Error('Unable to reload player response');
 	});
 
-	if (video.ytjs.video.streaming_data) {
+	if (videoInfo.streaming_data) {
 		sabrAdapter.setStreamingURL(
 			await video.ytjs.innertube.session.player!.decipher(
-				video.ytjs.video.streaming_data?.server_abr_streaming_url
+				videoInfo.streaming_data?.server_abr_streaming_url
 			)
 		);
 		sabrAdapter.setUstreamerConfig(
-			video.ytjs.video.player_config?.media_common_config.media_ustreamer_request_config
+			videoInfo.player_config?.media_common_config.media_ustreamer_request_config
 				?.video_playback_ustreamer_config
 		);
-		sabrAdapter.setServerAbrFormats(
-			video.ytjs.video.streaming_data.adaptive_formats.map(buildSabrFormat)
-		);
+		sabrAdapter.setServerAbrFormats(videoInfo.streaming_data.adaptive_formats.map(buildSabrFormat));
 	}
 
-	if (signal?.aborted) {
+	if (signal.aborted) {
 		sabrAdapter.dispose();
 		return null;
 	}
 	sabrAdapter.attach(player);
 
-	return sabrAdapter;
+	return {
+		refresh,
+		isBackingOff: () => shakaPlayerAdapter.isBackingOff(),
+		dispose() {
+			disposed = true;
+			console.debug('[SABR] Session ended', tokenSession.diagnostics);
+			tokenSession.dispose();
+			sabrAdapter.dispose();
+		}
+	};
 }

@@ -42,6 +42,11 @@ export const playerYouTubeJsFallback = persist(
 	createStorage(),
 	'youTubeJsFallback'
 );
+export const playerYouTubeEmbedFallback = persist(
+	writable(false),
+	createStorage(),
+	'youTubeEmbedFallback'
+);
 export const playerYouTubeJsAlways = persist(writable(false), createStorage(), 'youTubeJsAlways');
 export const playerAndroidAutoFullscreen = persist(
 	writable(false),
@@ -100,9 +105,21 @@ export interface PlayerState {
 export const playerState: Writable<PlayerState | undefined> = writable(undefined);
 export const playerLoadingStore: Writable<boolean> = writable(false);
 
+export const sleepTimerShakeToReset = persist(
+	writable(false),
+	createStorage(),
+	'sleepTimerShakeToReset'
+);
+export const sleepTimerVibrateBeforeEnd = persist(
+	writable(false),
+	createStorage(),
+	'sleepTimerVibrateBeforeEnd'
+);
+
 export interface SleepTimerState {
 	duration: number;
 	remaining: number;
+	warningVibrated: boolean;
 }
 export const sleepTimerStore = writable<SleepTimerState | undefined>(undefined);
 export const playerTheatreModeIsActive = writable(false);

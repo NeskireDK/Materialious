@@ -2,13 +2,19 @@
 	import {
 		addPlaylistVideo,
 		ensurePersonalPlaylists,
+		findPersonalPlaylistVideoEntries,
 		getPersonalPlaylists,
 		removePlaylistVideo
 	} from '#lib/api/index';
 	import type { PlaylistPage } from '#lib/api/model';
 	import { _ } from '#lib/i18n/index';
-	import { invidiousAuthStore, personalPlaylistsCacheStore } from '#lib/store';
-	import { isYTBackend } from '#lib/backend';
+	import {
+		invidiousAuthStore,
+		personalPlaylistsCacheStore,
+		rawMasterKeyStore,
+		backendInUseStore
+	} from '#lib/store';
+	import { isMaterialiousAccountActive, isYTBackend } from '#lib/backend';
 
 	interface Props {
 		mode: 'toggle' | 'clone';
@@ -38,12 +44,16 @@
 
 	let searchQuery = $state('');
 	let working = $state(false);
+	let failure = $state('');
+	let usingYouTube = $derived($backendInUseStore === 'yt' && isYTBackend());
 	let workingPlaylistId = $state<string | null>(null);
 	let dialogEl: HTMLDialogElement | undefined = $state();
-	let canManage = $derived($invidiousAuthStore && !isYTBackend());
+	let canManage = $derived(
+		($rawMasterKeyStore && isMaterialiousAccountActive()) || ($invidiousAuthStore && !usingYouTube)
+	);
 
 	$effect(() => {
-		ensurePersonalPlaylists();
+		if (canManage) ensurePersonalPlaylists();
 	});
 
 	let filteredPlaylists = $derived.by(() => {
@@ -57,14 +67,46 @@
 		inline ? ($personalPlaylistsCacheStore ?? []) : filteredPlaylists
 	);
 
+	// Membership for videos the playlist list doesn't embed (Invidious only
+	// returns the first 100 per playlist), keyed by `${playlistId}:${videoId}`.
+	let remoteMembership = $state<Record<string, boolean | 'checking'>>({});
+
+	function membershipKey(playlist: PlaylistPage) {
+		return `${playlist.playlistId}:${videoId}`;
+	}
+
 	function videoInPlaylist(playlist: PlaylistPage): boolean {
 		if (!videoId) return false;
-		return playlist.videos.some((v) => v.videoId === videoId);
+		if (playlist.videos.some((v) => v.videoId === videoId)) return true;
+		return remoteMembership[membershipKey(playlist)] === true;
+	}
+
+	function checkingPlaylist(playlist: PlaylistPage): boolean {
+		return remoteMembership[membershipKey(playlist)] === 'checking';
+	}
+
+	function resolveMembership() {
+		const id = videoId;
+		if (mode !== 'toggle' || !id) return;
+		for (const playlist of $personalPlaylistsCacheStore ?? []) {
+			const key = membershipKey(playlist);
+			if (
+				key in remoteMembership ||
+				playlist.videoCount <= playlist.videos.length ||
+				playlist.videos.some((v) => v.videoId === id)
+			)
+				continue;
+			remoteMembership[key] = 'checking';
+			findPersonalPlaylistVideoEntries(playlist, id, { priority: 'low' })
+				.then((entries) => (remoteMembership[key] = entries.length > 0))
+				.catch(() => delete remoteMembership[key]);
+		}
 	}
 
 	function open() {
 		if (!canManage) return;
 		searchQuery = '';
+		resolveMembership();
 		dialogEl?.showModal();
 	}
 
@@ -78,10 +120,11 @@
 
 	async function handleToggle(playlist: PlaylistPage) {
 		if (working || !videoId) return;
+		failure = '';
 		working = true;
 		workingPlaylistId = playlist.playlistId;
 		try {
-			const existing = playlist.videos.filter((v) => v.videoId === videoId);
+			const existing = await findPersonalPlaylistVideoEntries(playlist, videoId);
 			if (existing.length > 0) {
 				for (const v of existing) {
 					await removePlaylistVideo(playlist.playlistId, v.indexId);
@@ -89,34 +132,38 @@
 			} else {
 				await addPlaylistVideo(playlist.playlistId, videoId);
 			}
+			remoteMembership[membershipKey(playlist)] = existing.length === 0;
 			personalPlaylistsCacheStore.set(await getPersonalPlaylists());
-		} catch {
-			// Continue regardless of error
+			onComplete?.();
+		} catch (error) {
+			failure = error instanceof Error ? error.message : String(error);
 		}
 		working = false;
 		workingPlaylistId = null;
-		onComplete?.();
 	}
 
 	async function handleClone(playlist: PlaylistPage) {
 		if (working || !videoIds?.length) return;
+		failure = '';
 		working = true;
 		workingPlaylistId = playlist.playlistId;
 		try {
-			await Promise.all(videoIds.map((id) => addPlaylistVideo(playlist.playlistId, id)));
+			for (const id of videoIds) await addPlaylistVideo(playlist.playlistId, id);
 			personalPlaylistsCacheStore.set(await getPersonalPlaylists());
-		} catch {
-			// Continue regardless of error
+			onComplete?.();
+		} catch (error) {
+			failure = error instanceof Error ? error.message : String(error);
 		}
 		working = false;
 		workingPlaylistId = null;
-		onComplete?.();
 	}
 </script>
 
+{#if failure}<p role="alert" class="error-text">{failure}</p>{/if}
+
 {#if inline}
 	{#if canManage}
-		<button class={buttonClasses}>
+		<button class={buttonClasses} onclick={resolveMembership}>
 			<i>{buttonIcon}</i>
 			{#if buttonText}
 				<span>{buttonText}</span>
@@ -131,7 +178,12 @@
 								mode === 'toggle' ? handleToggle(personalPlaylist) : handleClone(personalPlaylist)}
 						>
 							<span class="max">{personalPlaylist.title}</span>
-							{#if working && workingPlaylistId === personalPlaylist.playlistId}
+							<small
+								>{personalPlaylist.playlistId.startsWith('materialious-')
+									? 'Materialious'
+									: 'Invidious'}</small
+							>
+							{#if (working && workingPlaylistId === personalPlaylist.playlistId) || (mode === 'toggle' && checkingPlaylist(personalPlaylist))}
 								<i>hourglass_empty</i>
 							{:else if mode === 'toggle'}
 								{#if videoInPlaylist(personalPlaylist)}
@@ -186,6 +238,7 @@
 
 		<div class="space"></div>
 
+		{#if failure}<p role="alert" class="error-text">{failure}</p>{/if}
 		<div class="playlist-list">
 			{#if displayPlaylists.length > 0}
 				{#each displayPlaylists as personalPlaylist (personalPlaylist.playlistId)}
@@ -197,7 +250,12 @@
 					>
 						<nav class="max">
 							<span class="max">{personalPlaylist.title}</span>
-							{#if working && workingPlaylistId === personalPlaylist.playlistId}
+							<small
+								>{personalPlaylist.playlistId.startsWith('materialious-')
+									? 'Materialious'
+									: 'Invidious'}</small
+							>
+							{#if (working && workingPlaylistId === personalPlaylist.playlistId) || (mode === 'toggle' && checkingPlaylist(personalPlaylist))}
 								<i>hourglass_empty</i>
 							{:else if mode === 'toggle'}
 								{#if videoInPlaylist(personalPlaylist)}

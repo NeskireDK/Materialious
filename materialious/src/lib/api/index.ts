@@ -1,12 +1,19 @@
 import {
-	getVideoYTjs,
-	getVideoPageYTjs,
-	continueVideoPlayerYTjs
-} from '#lib/api/youtubejs/video';
+	addPlaylistVideoBackend,
+	deletePersonalPlaylistBackend,
+	getPersonalPlaylistsBackend,
+	getPlaylistBackend,
+	isMaterialiousPlaylist,
+	postPersonalPlaylistBackend,
+	removePlaylistVideoBackend
+} from './backend/playlist';
+import { getVideoYTjs, getVideoPageYTjs, continueVideoPlayerYTjs } from '#lib/api/youtubejs/video';
 import { get } from 'svelte/store';
 import {
 	invidiousAuthStore,
 	personalPlaylistsCacheStore,
+	playlistCacheStore,
+	playerYouTubeEmbedFallback,
 	playerYouTubeJsAlways,
 	watchHistoryEnabledStore
 } from '../store';
@@ -15,6 +22,7 @@ import type {
 	Comments,
 	Feed,
 	PlaylistPage,
+	PlaylistPageVideo,
 	ResolvedUrl,
 	SearchSuggestion,
 	Subscription,
@@ -50,6 +58,8 @@ import {
 	startWebDownload
 } from './youtubejs/download';
 import type { AvailableFormats, DownloadResult, DownloadSelection } from './youtubejs/download';
+import { getDownloadFormatsAndroid, startAndroidDownload } from '#lib/android/download';
+import { Capacitor } from '@capacitor/core';
 import {
 	getCompanionFormats,
 	isCompanionAvailable,
@@ -89,6 +99,7 @@ import { postHistoryInvidious } from './invidious/history';
 import {
 	addPlaylistVideoInvidious,
 	deletePersonalPlaylistInvidious,
+	findPlaylistVideoEntriesInvidious,
 	getPersonalPlaylistsInvidious,
 	getPlaylistInvidious,
 	postPersonalPlaylistInvidious,
@@ -135,7 +146,8 @@ export async function getResolveUrl(url: string): Promise<ResolvedUrl> {
 export async function getVideo(
 	videoId: string,
 	local: boolean = false,
-	fetchOptions?: RequestInit
+	fetchOptions?: RequestInit,
+	tryLocalPlayback = false
 ): Promise<VideoPlay> {
 	if (
 		(get(playerYouTubeJsAlways) && isUnrestrictedPlatform()) ||
@@ -145,7 +157,7 @@ export async function getVideo(
 		return getVideoYTjs(videoId);
 	}
 
-	return getVideoInvidious(videoId, local, fetchOptions);
+	return getVideoInvidious(videoId, local, fetchOptions, tryLocalPlayback);
 }
 
 export async function getVideoPage(
@@ -161,7 +173,7 @@ export async function getVideoPage(
 		return getVideoPageYTjs(videoId);
 	}
 
-	return getVideoInvidious(videoId, local, fetchOptions);
+	return getVideoInvidious(videoId, local, fetchOptions, get(playerYouTubeEmbedFallback));
 }
 
 export async function continueVideoPlayer(videoId: string) {
@@ -455,6 +467,7 @@ export async function getPlaylist(
 	page: number = 1,
 	fetchOptions: RequestInit = {}
 ): Promise<PlaylistPage> {
+	if (isMaterialiousPlaylist(playlistId)) return getPlaylistBackend(playlistId, page, fetchOptions);
 	if (isYTBackend() || useEngineFallback('Playlist')) {
 		return await getPlaylistYTjs(playlistId);
 	}
@@ -462,48 +475,67 @@ export async function getPlaylist(
 	return getPlaylistInvidious(playlistId, page, fetchOptions);
 }
 
+let personalPlaylistVersion = 0;
+
 export function invalidatePersonalPlaylists() {
+	personalPlaylistVersion++;
 	personalPlaylistsCacheStore.set(null);
+	playlistCacheStore.set({});
 }
 
 export async function ensurePersonalPlaylists(): Promise<void> {
 	if (get(personalPlaylistsCacheStore)) return;
-	if (!get(invidiousAuthStore) || isYTBackend()) return;
+	if (!isMaterialiousAccountActive() && (!get(invidiousAuthStore) || isYTBackend())) return;
 	try {
-		personalPlaylistsCacheStore.set(await getPersonalPlaylists({ priority: 'low' }));
+		await getPersonalPlaylists({ priority: 'low' });
 	} catch {
-		personalPlaylistsCacheStore.set([]);
+		// Leave the cache empty so a later interaction can retry.
 	}
 }
 
 export async function getPersonalPlaylists(
 	fetchOptions: RequestInit = {}
 ): Promise<PlaylistPage[]> {
-	if (isYTBackend()) return [];
-
 	const cached = get(personalPlaylistsCacheStore);
 	if (cached) return cached;
 
-	const playlists = await getPersonalPlaylistsInvidious(fetchOptions);
+	const version = personalPlaylistVersion;
+	const requests: Promise<PlaylistPage[]>[] = [];
+	if (isMaterialiousAccountActive()) requests.push(getPersonalPlaylistsBackend(fetchOptions));
+	if (get(invidiousAuthStore) && !isYTBackend()) {
+		requests.push(getPersonalPlaylistsInvidious(fetchOptions));
+	}
+	const results = await Promise.allSettled(requests);
+	if (version !== personalPlaylistVersion) throw new Error('Playlist account changed');
+	const successful = results.filter((result) => result.status === 'fulfilled');
+	if (requests.length && !successful.length) {
+		const failure = results.find((result) => result.status === 'rejected');
+		throw failure?.reason;
+	}
+	const playlists = successful.flatMap((result) => result.value);
 	personalPlaylistsCacheStore.set(playlists);
 	return playlists;
 }
 
 export async function deletePersonalPlaylist(playlistId: string) {
-	if (isYTBackend()) return;
-
-	await deletePersonalPlaylistInvidious(playlistId);
+	if (isMaterialiousPlaylist(playlistId)) await deletePersonalPlaylistBackend(playlistId);
+	else await deletePersonalPlaylistInvidious(playlistId);
 	invalidatePersonalPlaylists();
 }
 
 export async function postPersonalPlaylist(
 	title: string,
 	privacy: 'public' | 'private' | 'unlisted',
-	fetchOptions: RequestInit = {}
+	fetchOptions: RequestInit = {},
+	provider: 'invidious' | 'materialious' = 'invidious'
 ) {
-	if (isYTBackend()) return;
-	await postPersonalPlaylistInvidious(title, privacy, fetchOptions);
+	let playlistId: string;
+	if (provider === 'materialious') {
+		if (privacy !== 'private') throw new Error('Materialious playlists are private');
+		playlistId = await postPersonalPlaylistBackend(title, fetchOptions);
+	} else playlistId = await postPersonalPlaylistInvidious(title, privacy, fetchOptions);
 	invalidatePersonalPlaylists();
+	return playlistId;
 }
 
 export async function addPlaylistVideo(
@@ -511,9 +543,41 @@ export async function addPlaylistVideo(
 	videoId: string,
 	fetchOptions: RequestInit = {}
 ) {
-	if (isYTBackend()) return;
-	await addPlaylistVideoInvidious(playlistId, videoId, fetchOptions);
+	if (isMaterialiousPlaylist(playlistId)) {
+		const video = await getVideo(videoId, false, fetchOptions);
+		await addPlaylistVideoBackend(
+			playlistId,
+			{
+				type: 'video',
+				videoId,
+				title: video.title,
+				author: video.author,
+				authorId: video.authorId,
+				lengthSeconds: video.lengthSeconds,
+				videoThumbnails: video.videoThumbnails,
+				viewCount: video.viewCount
+			},
+			fetchOptions
+		);
+	} else await addPlaylistVideoInvidious(playlistId, videoId, fetchOptions);
 	invalidatePersonalPlaylists();
+}
+
+// Personal playlists from Invidious only embed their first 100 videos, so a
+// video further in is looked up directly before deciding add vs remove.
+export async function findPersonalPlaylistVideoEntries(
+	playlist: PlaylistPage,
+	videoId: string,
+	fetchOptions: RequestInit = {}
+): Promise<PlaylistPageVideo[]> {
+	const entries = playlist.videos.filter((video) => video.videoId === videoId);
+	if (
+		entries.length > 0 ||
+		isMaterialiousPlaylist(playlist.playlistId) ||
+		playlist.videoCount <= playlist.videos.length
+	)
+		return entries;
+	return findPlaylistVideoEntriesInvidious(playlist.playlistId, videoId, fetchOptions);
 }
 
 export async function removePlaylistVideo(
@@ -521,13 +585,21 @@ export async function removePlaylistVideo(
 	indexId: string,
 	fetchOptions: RequestInit = {}
 ) {
-	if (isYTBackend()) return;
-
-	await removePlaylistVideoInvidious(playlistId, indexId, fetchOptions);
+	if (isMaterialiousPlaylist(playlistId))
+		await removePlaylistVideoBackend(playlistId, indexId, fetchOptions);
+	else await removePlaylistVideoInvidious(playlistId, indexId, fetchOptions);
 	invalidatePersonalPlaylists();
 }
 
+function isAndroid(): boolean {
+	return Capacitor.getPlatform() === 'android';
+}
+
 export async function getDownloadFormats(video: VideoPlay): Promise<AvailableFormats> {
+	if (isAndroid()) {
+		return await getDownloadFormatsAndroid(video.videoId);
+	}
+
 	if (isElectron()) {
 		return await getDownloadFormatsElectron(video.videoId);
 	}
@@ -554,7 +626,12 @@ export async function getDownloadFormats(video: VideoPlay): Promise<AvailableFor
 }
 
 export function isDownloadSupported(): boolean {
-	return isElectron() || (isOwnBackend() !== null && !isYTBackend()) || isCompanionAvailable();
+	return (
+		isAndroid() ||
+		isElectron() ||
+		(isOwnBackend() !== null && !isYTBackend()) ||
+		isCompanionAvailable()
+	);
 }
 
 export async function startDownload(
@@ -562,6 +639,10 @@ export async function startDownload(
 	selection: DownloadSelection,
 	onProgress?: (progress: number) => void
 ): Promise<DownloadResult> {
+	if (isAndroid()) {
+		return await startAndroidDownload(video.videoId, selection, onProgress);
+	}
+
 	if (isElectron()) {
 		return await startElectronDownload(video.videoId, selection, onProgress);
 	}

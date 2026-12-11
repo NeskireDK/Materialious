@@ -20,8 +20,15 @@ export const backendInUseStore: Writable<'ivg' | 'yt'> = persist(
 	'backendInUse'
 );
 
-export const invidiousAuthStore: Writable<null | { username: string; token: string }> = persist(
-	writable(null),
+export const invidiousAuthStore: Writable<null | {
+	username: string;
+	token: string;
+	instance?: string;
+}> = persist(writable(null), createStorage(), 'authToken');
+
+// The Invidious API can't clear notifications, so dismissal is stored on this device.
+export const notificationsClearedAtStore: Writable<number> = persist(
+	writable(0),
 	createStorage(),
-	'authToken'
+	'notificationsClearedAt'
 );

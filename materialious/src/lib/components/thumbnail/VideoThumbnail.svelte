@@ -169,14 +169,32 @@
 		};
 	});
 
+	// The page scrolls inside a container (e.g. main.root) rather than the viewport, so the
+	// observer must use that container as its root for rootMargin to have any effect.
+	function getScrollParent(element: HTMLElement): HTMLElement | null {
+		let parent = element.parentElement;
+		while (parent) {
+			const { overflowY } = getComputedStyle(parent);
+			if (overflowY === 'auto' || overflowY === 'scroll') return parent;
+			parent = parent.parentElement;
+		}
+		return null;
+	}
+
 	onMount(() => {
+		// On small screens (single column) preload roughly 3 thumbnails ahead.
+		const preloadAhead = isMobile() || window.matchMedia('(max-width: 600px)').matches;
 		thumbnailObserver = new IntersectionObserver(
 			([entry]) => {
-				if (entry.isIntersecting) thumbnailInView = true;
+				if (entry.isIntersecting) {
+					thumbnailInView = true;
+					thumbnailObserver.disconnect();
+				}
 			},
 			{
-				rootMargin: isMobile()
-					? `${Math.ceil((thumbnailElement?.getBoundingClientRect().height || 180) * 3)}px 0px`
+				root: thumbnailElement ? getScrollParent(thumbnailElement) : null,
+				rootMargin: preloadAhead
+					? `${Math.ceil((thumbnailElement?.getBoundingClientRect().height || 300) * 3)}px 0px`
 					: '0px'
 			}
 		);
@@ -406,7 +424,7 @@
 			data-sveltekit-preload-data="false"
 			onclick={onVideoSelected}
 		>
-			<div class="thumbnail-image">
+			<div class="thumbnail-image" class:cover-thumbnail={!useYtCrop}>
 				<div class:crop={thumbnailHeight > thumbnailWidth || useYtCrop} class:yt-crop={useYtCrop}>
 					<img
 						class="responsive"
@@ -687,6 +705,10 @@
 		width: 100%;
 		aspect-ratio: 16 / 9;
 		overflow: hidden;
+	}
+
+	.cover-thumbnail img {
+		object-fit: cover;
 	}
 
 	.thumbnail-image > div:not(.tv-play):not(.chip) {

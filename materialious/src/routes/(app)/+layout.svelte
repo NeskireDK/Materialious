@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { invalidatePersonalPlaylists } from '#lib/api/index';
 	import { resolve } from '$app/paths';
 	import { resolvePath, resolveWatchPath } from '#lib/paths';
 	import { goto } from '$app/navigation';
@@ -16,7 +17,9 @@
 	import { getPages } from '#lib/navPages';
 	import {
 		invidiousAuthStore,
+		invidiousInstanceStore,
 		interfaceDefaultPage,
+		interfaceCustomTitleBar,
 		playerLoadingStore,
 		playerState,
 		playerTheatreModeIsActive,
@@ -27,20 +30,24 @@
 		hideSearchStore,
 		keybindStore,
 		interfaceMobileBackButtonStore,
-		videoQueueStore
+		videoQueueStore,
+		notificationsClearedAtStore
 	} from '#lib/store';
 	import { Capacitor } from '@capacitor/core';
 	import ui from 'beercss';
 	import { onDestroy, onMount } from 'svelte';
+	import { derived } from 'svelte/store';
 	import Mousetrap from 'mousetrap';
 	import { _ } from '#lib/i18n/index';
 	import { isMaterialiousAccountActive, isYTBackend } from '#lib/backend';
 	import { isAndroidTv, isMobile, keyCodeMap } from '#lib/utils';
 	import { getNextFocus } from '@bbc/tv-lrud-spatial';
-	import { goToInvidiousLogin, materialiousLogout } from '#lib/auth';
+	import { materialiousLogout } from '#lib/auth';
 	import { backendFetch } from '#lib/api/backend/request';
 	import PlayerPip from '#lib/components/player/PlayerPip.svelte';
-	import Toast from '#lib/components/Toast.svelte';
+	import Toast, { addToast } from '#lib/components/Toast.svelte';
+	import { HTTPError } from '#lib/api/invidious/request';
+	import { isRejectedInvidiousSession } from '#lib/api/invidious/session';
 	import { isOwnBackend } from '#lib/shared/index';
 	import { configBackendCache } from '#lib/stores/backend';
 	import WatchParty from '#lib/components/WatchParty.svelte';
@@ -48,15 +55,33 @@
 
 	let { children } = $props();
 
-	const showLogin = $derived(!isYTBackend() || !!isOwnBackend()?.internalAuth);
+	const ownBackendStore = derived([materialiousBackendStore, configBackendCache], () =>
+		isOwnBackend()
+	);
+	const ytBackendStore = derived([backendInUseStore, ownBackendStore], () => isYTBackend());
+	const showLogin = $derived(
+		!!$ownBackendStore?.internalAuth || (!!$invidiousInstanceStore && !$ytBackendStore)
+	);
 
 	const accountLoggedIn = $derived(
-		(!!$rawMasterKeyStore && (!!isOwnBackend()?.internalAuth || !!$materialiousBackendStore)) ||
-			(!!$invidiousAuthStore && !isOwnBackend()?.internalAuth)
+		(!!$rawMasterKeyStore && (!!$ownBackendStore?.internalAuth || !!$materialiousBackendStore)) ||
+			(!!$invidiousAuthStore && !$ownBackendStore?.internalAuth)
 	);
 
 	let mobileSearchShow = $state(false);
+
+	// The mobile search overlay only makes sense on small screens. If the
+	// viewport grows (e.g. rotating a device or resizing the window) while it
+	// is open, drop it so the desktop search bar is not duplicated.
+	let isSmallScreen = $state(true);
 	let notifications: Notification[] = $state([]);
+	const newNotifications = $derived(
+		notifications.filter((video) => video.published > $notificationsClearedAtStore)
+	);
+
+	function clearNotifications() {
+		notificationsClearedAtStore.set(Math.max(...newNotifications.map((video) => video.published)));
+	}
 	let playerIsPip = $state(false);
 	let isAndroidPictureInPicture = $state(false);
 	let showWatchParty = $state(page.url.searchParams.get('room') !== null);
@@ -74,6 +99,28 @@
 	let pages = $state(getPages());
 	let pictureInPictureListener: { remove: () => Promise<void> } | undefined;
 
+	// The desktop app draws its own top toolbar unless the user picks the native title bar.
+	const desktopTitleBarSupported =
+		Capacitor.getPlatform() === 'electron' && window.electronAPI?.customTitleBarSupported === true;
+	const customTitleBarVisible = $derived(desktopTitleBarSupported && $interfaceCustomTitleBar);
+	let desktopWindowMaximized = $state(false);
+
+	onMount(() => {
+		if (!desktopTitleBarSupported) return;
+
+		// Keep the Electron window in sync with the persisted preference.
+		void window.electronAPI.setCustomTitleBar($interfaceCustomTitleBar).catch(() => {});
+		void window.electronAPI
+			.isWindowMaximized()
+			.then((maximized) => (desktopWindowMaximized = maximized))
+			.catch(() => {});
+		return window.electronAPI.onWindowState((state) => (desktopWindowMaximized = state.maximized));
+	});
+
+	function windowControl(action: 'minimize' | 'maximize' | 'close') {
+		window.electronAPI?.windowControl(action);
+	}
+
 	onMount(async () => {
 		if (Capacitor.getPlatform() === 'android') {
 			pictureInPictureListener = await AndroidPictureInPicture.addListener(
@@ -85,17 +132,30 @@
 		}
 	});
 
+	onMount(() => {
+		const mediaQuery = window.matchMedia('(max-width: 600px)');
+		const updateSmallScreen = (event?: MediaQueryListEvent) => {
+			isSmallScreen = event ? event.matches : mediaQuery.matches;
+		};
+		updateSmallScreen();
+		mediaQuery.addEventListener('change', updateSmallScreen);
+		return () => mediaQuery.removeEventListener('change', updateSmallScreen);
+	});
+
 	onDestroy(async () => {
 		await pictureInPictureListener?.remove();
 	});
 
 	invidiousAuthStore.subscribe(() => {
+		invalidatePersonalPlaylists();
 		pages = getPages();
 	});
 	rawMasterKeyStore.subscribe(() => {
+		invalidatePersonalPlaylists();
 		pages = getPages();
 	});
 	backendInUseStore.subscribe(() => {
+		invalidatePersonalPlaylists();
 		pages = getPages();
 	});
 
@@ -107,22 +167,57 @@
 		requestAnimationFrame(() => resetScroll());
 	});
 
+	$effect(() => {
+		if (!isSmallScreen) mobileSearchShow = false;
+	});
+
 	async function login() {
 		if (isOwnBackend()?.internalAuth) {
 			goto(resolve('/(app)/login/internal'));
 			return;
 		}
 
-		if (!isAndroidTv()) {
-			await goToInvidiousLogin();
-		} else {
-			goto(resolve('/(app)/login/tv'));
-		}
+		goto(resolve('/(app)/login/invidious'));
 	}
 
 	async function loadNotifications() {
-		const feed = await getFeed(100, 1);
-		notifications = feed.notifications;
+		const checkedAuth = $invidiousAuthStore;
+		const checkedInstance = $invidiousInstanceStore;
+		if (!checkedAuth || !checkedInstance || isYTBackend()) return;
+
+		const stillCurrent = () =>
+			checkedAuth === $invidiousAuthStore &&
+			checkedInstance === $invidiousInstanceStore &&
+			!isYTBackend();
+
+		try {
+			const feed = await getFeed(100, 1);
+			if (stillCurrent()) notifications = feed.notifications;
+		} catch (error) {
+			if (!stillCurrent()) return;
+			console.error('Failed to load invidious feed', error);
+			if (
+				error instanceof HTTPError &&
+				isRejectedInvidiousSession(error.response.status, error.apiError)
+			) {
+				// Keep the synchronized cloud copy; it may still be used by other devices.
+				invidiousAuthStore.set(null);
+				addToast({ data: { text: $_('invidiousSessionExpired'), icon: 'error' } });
+			} else {
+				addToast({
+					data: {
+						text: $_('invidiousCheckFailed'),
+						icon: 'error',
+						action: {
+							text: $_('player.retry'),
+							action: () => {
+								void loadNotifications();
+							}
+						}
+					}
+				});
+			}
+		}
 	}
 
 	function resetScroll() {
@@ -134,12 +229,7 @@
 
 	onMount(async () => {
 		if ($invidiousAuthStore && !isYTBackend()) {
-			loadNotifications().catch((error) => {
-				console.error('Failed to load invidious feed', error);
-				// A rejected token is only invalid on this device. Don't delete the
-				// synchronized cloud copy, which other (or future) sessions rely on.
-				invidiousAuthStore.set(null);
-			});
+			void loadNotifications();
 		}
 
 		if (isMaterialiousAccountActive()) {
@@ -322,7 +412,7 @@
 
 <svelte:window onkeydown={recoverLostFocus} />
 
-<div>
+<div class:custom-title-bar={customTitleBarVisible}>
 	<nav
 		id="left-nav"
 		class="left m l surface-container"
@@ -345,38 +435,104 @@
 			</header>
 		{/if}
 		{#if isAndroidTv()}
-			<a href={resolve('/(app)/search')} class:active={page.url.href.endsWith('/search')}>
+			<a
+				href={resolve('/(app)/search')}
+				class:active={page.url.pathname === resolve('/(app)/search')}
+			>
 				<i>search</i>
 				<div>{$_('searchPlaceholder')}</div>
 			</a>
 		{/if}
 		{#each pages as navPage (navPage)}
-			<a href={resolvePath(navPage.href)} class:active={page.url.href.endsWith(navPage.href)}
+			<a
+				href={resolvePath(navPage.href)}
+				class:active={page.url.pathname === resolvePath(navPage.href)}
 				><i>{navPage.icon}</i>
 				<div>{navPage.name}</div>
 			</a>
 		{/each}
 		{#if isAndroidTv()}
 			<div class="divider"></div>
-			<a href={resolve('/(app)/settings')} class:active={page.url.href.endsWith('/settings')}>
+			<a
+				href={resolve('/(app)/settings')}
+				class:active={page.url.pathname === resolve('/(app)/settings')}
+			>
 				<i>settings</i>
 				<div>{$_('layout.settings')}</div>
 			</a>
 			{#if showLogin}
 				{#if !accountLoggedIn}
-					<a onclick={login} href="#login">
+					<a
+						onclick={login}
+						href="#login"
+						class:active={page.url.pathname === resolve('/(app)/login/internal') ||
+							page.url.pathname === resolve('/(app)/login/invidious')}
+					>
 						<i>login</i>
 						<div>{$_('layout.login')}</div>
 					</a>
 				{/if}
 			{/if}
 		{/if}
+		{#if Capacitor.getPlatform() === 'android' && !isAndroidTv() && showLogin && !accountLoggedIn}
+			<a
+				href={$ownBackendStore?.internalAuth ? resolve('/(app)/login/internal') : '#login'}
+				class:active={page.url.pathname === resolve('/(app)/login/internal') ||
+					page.url.pathname === resolve('/(app)/login/invidious')}
+				onclick={(event) => {
+					event.preventDefault();
+					void login();
+				}}
+			>
+				<i>login</i>
+				<div>{$_('layout.login')}</div>
+			</a>
+		{/if}
 	</nav>
 	{#if !isAndroidTv()}
+		{#if customTitleBarVisible}
+			<div
+				class="window-title-bar"
+				role="presentation"
+				class:hide-element={$playerIsInWindowFullscreen}
+			>
+				<div class="window-controls">
+					<button
+						class="circle small transparent"
+						aria-label={$_('layout.minimizeWindow')}
+						title={$_('layout.minimizeWindow')}
+						onclick={() => windowControl('minimize')}
+					>
+						<i>remove</i>
+					</button>
+					<button
+						class="circle small transparent"
+						aria-label={desktopWindowMaximized
+							? $_('layout.restoreWindow')
+							: $_('layout.maximizeWindow')}
+						title={desktopWindowMaximized
+							? $_('layout.restoreWindow')
+							: $_('layout.maximizeWindow')}
+						onclick={() => windowControl('maximize')}
+					>
+						<i>{desktopWindowMaximized ? 'filter_none' : 'crop_square'}</i>
+					</button>
+					<button
+						class="circle small transparent window-close"
+						aria-label={$_('layout.closeWindow')}
+						title={$_('layout.closeWindow')}
+						onclick={() => windowControl('close')}
+					>
+						<i>close</i>
+					</button>
+				</div>
+			</div>
+		{/if}
 		<nav
 			class="top"
 			id="top-content"
 			class:tv-nav={isAndroidTv()}
+			class:electron-drag={customTitleBarVisible}
 			class:hide-element={$playerIsInWindowFullscreen || isAndroidPictureInPicture}
 		>
 			{#if $playerTheatreModeIsActive}
@@ -424,8 +580,8 @@
 				<div class="max"></div>
 			{/if}
 
-			{#if mobileSearchShow}
-				<div class="mobile-search-container">
+			{#if mobileSearchShow && isSmallScreen}
+				<div class="mobile-search-container s">
 					<div style="width: 100%;">
 						<Search autoFocus on:searchCancelled={() => (mobileSearchShow = false)} />
 					</div>
@@ -466,10 +622,10 @@
 						}}
 						><i>notifications</i>
 						<div class="badge secondary">
-							{#if notifications.length > 99}
+							{#if newNotifications.length > 99}
 								99+
 							{:else}
-								{notifications.length}
+								{newNotifications.length}
 							{/if}
 						</div>
 						<div class="tooltip bottom">{$_('layout.notifications')}</div>
@@ -501,31 +657,27 @@
 			<a
 				class="round"
 				href={resolvePath(navPage.href)}
-				class:active={page.url.href.endsWith(navPage.href)}
+				class:active={page.url.pathname === resolvePath(navPage.href)}
 				data-sveltekit-preload-data="false"
 				><i>{navPage.icon}</i>
 				<span style="font-size: .8em;">{navPage.name}</span>
 			</a>
 		{/each}
 		{#if Capacitor.getPlatform() === 'android' && !isAndroidTv() && showLogin && !accountLoggedIn}
-			<button class="transparent vertical" onclick={login}>
+			<a
+				class="round"
+				href={$ownBackendStore?.internalAuth ? resolve('/(app)/login/internal') : '#login'}
+				class:active={page.url.pathname === resolve('/(app)/login/internal')}
+				onclick={(event) => {
+					event.preventDefault();
+					void login();
+				}}
+			>
 				<i>login</i>
 				<span style="font-size: .8em;">{$_('layout.login')}</span>
-			</button>
+			</a>
 		{/if}
 	</nav>
-
-	{#if Capacitor.getPlatform() === 'android' && !isAndroidTv() && showLogin && !accountLoggedIn}
-		<nav
-			class="bottom m l"
-			class:hide-element={$playerIsInWindowFullscreen || isAndroidPictureInPicture}
-		>
-			<button class="transparent vertical" onclick={login}>
-				<i>login</i>
-				<span>{$_('layout.login')}</span>
-			</button>
-		</nav>
-	{/if}
 
 	{#if !isAndroidTv()}
 		<Settings />
@@ -534,15 +686,21 @@
 	<dialog class="right surface-container" id="dialog-notifications">
 		<header class="row">
 			<h4 class="max">{$_('layout.notifications')}</h4>
+			{#if newNotifications.length > 0}
+				<button class="transparent" onclick={clearNotifications}>
+					<i>clear_all</i>
+					<span>{$_('layout.clearNotifications')}</span>
+				</button>
+			{/if}
 			<button class="circle transparent" data-ui="#dialog-notifications" aria-label={$_('cancel')}
 				><i>close</i></button
 			>
 		</header>
-		{#if notifications.length === 0}
+		{#if newNotifications.length === 0}
 			<p class="notifications-empty">{$_('layout.noNewNotifications')}</p>
 		{:else}
 			<div class="notifications-list">
-				{#each notifications as notification (notification)}
+				{#each newNotifications as notification (notification)}
 					<article class="no-padding border notification-thumbnail">
 						<Thumbnail video={notification} sideways={true}></Thumbnail>
 					</article>
@@ -635,6 +793,74 @@
 <style>
 	.hide-element {
 		display: none !important;
+	}
+
+	.electron-drag {
+		-webkit-app-region: drag;
+	}
+
+	.electron-drag :global(a),
+	.electron-drag :global(button),
+	.electron-drag :global(input),
+	.electron-drag :global(.field),
+	.electron-drag :global(.chip) {
+		-webkit-app-region: no-drag;
+	}
+
+	/*
+	 * Drag regions are hit-tested by the OS, ignoring z-index, so they swallow
+	 * clicks on overlays rendered above the nav. Disable dragging while a
+	 * dialog/overlay/menu is open so clicking the backdrop can close it.
+	 */
+	:global(body:has(dialog[open], .overlay.active, menu.active)) .electron-drag {
+		-webkit-app-region: no-drag;
+	}
+
+	/* Slim window bar across the full width; the side nav starts below it. */
+	.custom-title-bar:has(> main) {
+		grid-template-rows: auto auto auto minmax(0, 1fr) auto auto;
+		grid-template-areas:
+			'titlebar titlebar titlebar'
+			'left top right'
+			'left header right'
+			'left main right'
+			'left footer right'
+			'left bottom right';
+	}
+
+	.custom-title-bar:has(> main) nav.left {
+		block-size: auto;
+	}
+
+	.window-title-bar {
+		grid-area: titlebar;
+		display: flex;
+		align-items: center;
+		justify-content: flex-end;
+		block-size: 2rem;
+		padding-inline: 0.25rem;
+		background-color: var(--surface);
+		-webkit-app-region: drag;
+	}
+
+	.window-controls {
+		display: flex;
+		align-items: center;
+		gap: 0.25rem;
+		-webkit-app-region: no-drag;
+	}
+
+	.window-controls button {
+		margin: 0;
+	}
+
+	.window-controls i {
+		font-size: 1.125rem;
+	}
+
+	.window-controls button.window-close:hover {
+		background-color: var(--error);
+		color: var(--on-error);
 	}
 
 	.tv-nav {

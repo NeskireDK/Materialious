@@ -1,6 +1,6 @@
 {
 	"name": "Materialious",
-	"version": "1.18.26",
+	"version": "1.19.12",
 	"description": "Modern material design for YouTube and Invidious.",
 	"desktopName": "us.materialio.Materialious",
 	"build": {
@@ -31,7 +31,7 @@
 	"dependencies": {
 		"@capacitor-community/electron": "^5.0.0",
 		"@materialious/shared": "file:../shared",
-		"@types/jsdom": "^28.0.3",
+		"@types/jsdom": "^30.0.0",
 		"bgutils-js": "^4.0.3",
 		"chokidar": "~6.0.0",
 		"electron-is-dev": "~3.0.1",
@@ -39,14 +39,14 @@
 		"electron-unhandled": "^6.0.0",
 		"electron-updater": "^6.8.11",
 		"electron-window-state": "^5.0.3",
-		"ffmpeg-static": "^5.3.0",
-		"googlevideo": "^5.0.1",
-		"jsdom": "^31.0.0",
+		"googlevideo": "^5.1.0",
+		"jsdom": "^31.0.1",
 		"jsonfile": "^6.2.1",
+		"mediabunny": "^1.66.5",
 		"youtubei.js": "^18.3.0"
 	},
 	"devDependencies": {
-		"electron": "^45.2.3",
+		"electron": "^45.5.0",
 		"electron-builder": "^26.18.0",
 		"electron-rebuild": "^3.2.9",
 		"typescript": "^7.0.2"
@@ -57,5 +57,10 @@
 	"keywords": [
 		"capacitor",
 		"electron"
-	]
+	],
+	"allowScripts": {
+		"electron-winstaller": true,
+		"lzma-native": true,
+		"fsevents": true
+	}
 }

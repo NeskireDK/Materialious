@@ -4,16 +4,19 @@ import { authTokenStore, rawMasterKeyStore } from '#lib/store';
 import type { Solution, Challenge } from 'altcha-lib/types';
 import { backendFetch } from './request';
 import type { IsOwnBackend } from '#lib/shared/index';
+import { USERNAME_TAKEN } from '#lib/auth/userCreateError';
 
 export type DerivePassword = (rawPassword: string, passwordSalt: Uint8Array) => Promise<Uint8Array>;
 type captchaPayload = { solution: Solution; challenge: Challenge };
 
+export type CreateUserResult = 'success' | 'username_taken' | 'failed';
+
 export async function createUserBackend(
 	username: string,
 	rawPassword: string,
-	captchaPayload: captchaPayload,
+	captchaPayload: captchaPayload | null,
 	derivePassword: DerivePassword
-): Promise<boolean> {
+): Promise<CreateUserResult> {
 	await sodium.ready;
 
 	const passwordSalt = sodium.randombytes_buf(sodium.crypto_pwhash_SALTBYTES);
@@ -49,7 +52,13 @@ export async function createUserBackend(
 		})
 	});
 
-	if (!userCreateResp.ok) return false;
+	if (!userCreateResp.ok) {
+		const body = await userCreateResp.json().catch(() => null);
+		if (body?.message === USERNAME_TAKEN || body?.error === USERNAME_TAKEN) {
+			return USERNAME_TAKEN;
+		}
+		return 'failed';
+	}
 
 	const createJson = await userCreateResp.json().catch(() => null);
 	if (createJson?.token) {
@@ -58,19 +67,20 @@ export async function createUserBackend(
 
 	rawMasterKeyStore.set(sodium.to_base64(rawDecryptionMasterKey));
 
-	return true;
+	return 'success';
 }
 
 export async function loginUserBackend(
 	username: string,
 	rawPassword: string,
-	captchaPayload: captchaPayload,
-	derivePassword: DerivePassword
-): Promise<boolean> {
+	captchaPayload: captchaPayload | null,
+	derivePassword: DerivePassword,
+	twoFactorToken?: string
+): Promise<'success' | 'two_factor_required' | 'failed'> {
 	await sodium.ready;
 
-	const passwordSaltsResp = await backendFetch(`/api/user/${username}/public`);
-	if (!passwordSaltsResp.ok) return false;
+	const passwordSaltsResp = await backendFetch(`/api/user/${encodeURIComponent(username)}/public`);
+	if (!passwordSaltsResp.ok) return 'failed';
 
 	const passwordSalts = await passwordSaltsResp.json();
 
@@ -84,11 +94,15 @@ export async function loginUserBackend(
 		body: JSON.stringify({
 			username,
 			passwordHash: sodium.to_base64(loginHash),
-			captchaPayload
+			captchaPayload,
+			twoFactorToken
 		})
 	});
 
-	if (!loginResp.ok) return false;
+	if (!loginResp.ok) {
+		const body = await loginResp.json().catch(() => null);
+		return body?.error === 'two_factor_required' ? 'two_factor_required' : 'failed';
+	}
 
 	const loginJson = await loginResp.json();
 
@@ -109,7 +123,7 @@ export async function loginUserBackend(
 
 	rawMasterKeyStore.set(sodium.to_base64(rawDecryptionMasterKey));
 
-	return true;
+	return 'success';
 }
 
 export async function deriveDecryptionKey(
@@ -128,15 +142,42 @@ export async function deriveDecryptionKey(
 	);
 }
 
+export type SensitiveActionResult = 'success' | 'two_factor_required' | 'failed';
+
+async function sensitiveActionResult(response: Response): Promise<SensitiveActionResult> {
+	if (response.ok) return 'success';
+	const body = await response.json().catch(() => null);
+	return body?.error === 'two_factor_required' ? 'two_factor_required' : 'failed';
+}
+
+export async function deleteUserBackend(
+	currentPassword: string,
+	derivePassword: DerivePassword,
+	twoFactorToken?: string
+): Promise<SensitiveActionResult> {
+	await sodium.ready;
+	const meResp = await backendFetch('/api/user/me');
+	if (!meResp.ok) return 'failed';
+	const me = await meResp.json();
+	const loginHash = await derivePassword(currentPassword, sodium.from_base64(me.passwordSalt));
+	const response = await backendFetch('/api/user/delete', {
+		method: 'DELETE',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ currentPasswordHash: sodium.to_base64(loginHash), twoFactorToken })
+	});
+	return sensitiveActionResult(response);
+}
+
 export async function resetPasswordBackend(
 	currentPassword: string,
 	newPassword: string,
-	derivePassword: DerivePassword
-): Promise<boolean> {
+	derivePassword: DerivePassword,
+	twoFactorToken?: string
+): Promise<SensitiveActionResult> {
 	await sodium.ready;
 
 	const meResp = await backendFetch('/api/user/me');
-	if (!meResp.ok) return false;
+	if (!meResp.ok) return 'failed';
 	const me = await meResp.json();
 
 	const currentPasswordSalt = sodium.from_base64(me.passwordSalt);
@@ -149,7 +190,7 @@ export async function resetPasswordBackend(
 	const newRawDecryptionKey = await deriveDecryptionKey(newPassword, newDecryptionKeySalt);
 
 	const rawMasterKeyBase64 = get(rawMasterKeyStore);
-	if (!rawMasterKeyBase64) return false;
+	if (!rawMasterKeyBase64) return 'failed';
 	const rawDecryptionMasterKey = sodium.from_base64(rawMasterKeyBase64);
 
 	const newNonce = sodium.randombytes_buf(sodium.crypto_secretbox_NONCEBYTES);
@@ -171,16 +212,18 @@ export async function resetPasswordBackend(
 			masterKey: {
 				cipher: sodium.to_base64(newMasterKeyCipher),
 				nonce: sodium.to_base64(newNonce)
-			}
+			},
+			twoFactorToken
 		})
 	});
 
-	if (!resp.ok) return false;
+	const result = await sensitiveActionResult(resp);
+	if (result !== 'success') return result;
 
 	// Raw master key hasn't changed, but re-set it to keep store fresh
 	rawMasterKeyStore.set(rawMasterKeyBase64);
 
-	return true;
+	return 'success';
 }
 
 export async function configBackend(): Promise<IsOwnBackend | null> {
