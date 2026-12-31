@@ -1,13 +1,17 @@
 import type { Feed, Subscription, Video } from '../model';
-import { buildAuthHeaders, buildPath, fetchErrorHandle } from './request';
+import { buildAuthHeaders, buildOptionalAuthHeaders, buildPath, fetchErrorHandle } from './request';
 
 export async function getPopularInvidious(fetchOptions?: RequestInit): Promise<Video[]> {
-	const resp = await fetchErrorHandle(await fetch(buildPath('popular'), fetchOptions));
+	const resp = await fetchErrorHandle(
+		await fetch(buildPath('popular'), { ...buildOptionalAuthHeaders(), ...fetchOptions })
+	);
 	return await resp.json();
 }
 
 export async function getTrendingInvidious(fetchOptions?: RequestInit): Promise<Video[]> {
-	const resp = await fetchErrorHandle(await fetch(buildPath('trending'), fetchOptions));
+	const resp = await fetchErrorHandle(
+		await fetch(buildPath('trending'), { ...buildOptionalAuthHeaders(), ...fetchOptions })
+	);
 	return await resp.json();
 }
 

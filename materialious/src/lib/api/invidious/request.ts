@@ -81,3 +81,8 @@ export function buildAuthHeaders(): { headers: Record<string, string> } {
 		return { headers: { Authorization: `Bearer ${authToken}` } };
 	}
 }
+
+/** Auth headers for an endpoint that also answers logged-out viewers. */
+export function buildOptionalAuthHeaders(): { headers: Record<string, string> } {
+	return get(invidiousAuthStore)?.token ? buildAuthHeaders() : { headers: {} };
+}
